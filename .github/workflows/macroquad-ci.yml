@@ -1,0 +1,43 @@
+name: Macroquad CI
+
+on:
+  push:
+    branches: [feature/macroquad-migration]
+    paths:
+      - 'rust/**'
+      - '.github/workflows/macroquad-ci.yml'
+  pull_request:
+    branches: [feature/macroquad-migration]
+    paths:
+      - 'rust/**'
+      - '.github/workflows/macroquad-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macroquad-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust format, lint, test and release build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native audio dependencies
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+      - name: Install Rust toolchain
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Check formatting
+        run: cargo +stable fmt --all -- --check
+      - name: Strict Clippy
+        run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
+      - name: Test workspace and Java replay fixtures
+        run: cargo +stable test --locked --workspace
+      - name: Build native release
+        run: cargo +stable build --locked --workspace --release

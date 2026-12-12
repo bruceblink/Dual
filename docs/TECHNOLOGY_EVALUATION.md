@@ -2,7 +2,7 @@
 
 ## 结论
 
-`Dual` 当前保留 **Java 21 + Processing** 作为迁移基线，同时在 `feature/macroquad-migration` 分支新增 **Rust + Macroquad** 客户端和 **Rust + Tokio** Relay。Rust 迁移采用并行渐进方式，先交付 Windows 本地版，再完成联机互操作；Java 实现保留到 Rust 联机验收和切换评估完成。迁移细节见 [Macroquad 迁移计划](01-macroquad-migration-plan.md)。
+`Dual` 当前保留 **Java 21 + Processing** 作为迁移基线，同时在 `feature/macroquad-migration` 分支新增 **Rust + Macroquad** 客户端和 **Rust + Tokio** Relay。自 2026-12-12 起，`feature/macroquad-migration` 是唯一后续开发基准。所有新客户端功能使用 Rust + Macroquad，所有新 Relay 功能使用 Rust + Tokio。Java 实现仅用于行为对照和回滚，保留到 Rust 联机验收和切换评估完成。当前 Rust Relay 尚未实现。迁移细节见 [Macroquad 迁移计划](01-macroquad-migration-plan.md)。
 
 `dual-game-client` 是另一款独立游戏。它使用 Godot，不代表 `Dual` 的技术升级，也不是 `Dual` 的正式版、重制版或替代工程。两个项目只是在同一开发环境中并存，不能据此合并产品定位或开发计划。
 
@@ -19,9 +19,9 @@
 
 ## 技术边界
 
-- Java 基线玩法继续按现有开发计划演进；Rust 迁移按 [Macroquad 迁移计划](01-macroquad-migration-plan.md) 单独验收。
+- Java 基线不再演进新玩法；所有新功能和修复优先在 Rust 实现，迁移按 [Macroquad 迁移计划](01-macroquad-migration-plan.md) 单独验收。
 - Java Relay 当前只转发客户端输入、回合结果和再战请求，不维护权威游戏状态；Rust Relay 必须保持同一报文和行为边界。
-- 如果未来需要房间码、匹配、断线恢复或服务端权威判定，应先由 `Dual` 的玩法和发布需求驱动设计，再独立评估是否升级现有 Java 服务端。
+- 如果未来需要房间码、匹配、断线恢复或服务端权威判定，应先由 `Dual` 的玩法和发布需求驱动设计，再独立评估 Rust Relay 的协议升级。
 - 另一个 Godot 游戏的场景、脚本、协议、资产、版本和里程碑均不属于 `Dual`。
 
 ## 演进原则
@@ -35,7 +35,7 @@
 
 | 项目 | 定位 | 与 `Dual` 的关系 |
 | --- | --- | --- |
-| `Dual` | Java + Processing 双人弓箭对战游戏 | 当前项目，继续独立开发。 |
+| `Dual` | Rust + Macroquad 双人弓箭对战游戏（Java 历史基线保留至迁移验收） | 当前项目，继续独立开发。 |
 | `dual-game-client` | Godot 开发的另一款游戏 | 产品和工程均独立，不是 `Dual` 的后续版本。 |
 
 因此，任何把 `Dual` 描述为“冻结 Demo”，或把 Godot 项目描述为其“正式游戏”的文档，均属于错误描述。

@@ -16,7 +16,7 @@
 
 ## 1. 目标与范围
 
-本计划把当前 Java 21 + Processing 的 `Dual` 客户端逐步迁移为 Rust + Macroquad 客户端，并同时建立 Rust Relay。迁移期间保留 Java 客户端和 Java Relay，先完成 Rust 本地版，再完成跨实现联机互操作，最后由单独的发布决定切换默认客户端。
+本计划把当前 Java 21 + Processing 的 `Dual` 客户端逐步迁移为 Rust + Macroquad 客户端，并同时建立 Rust Relay。迁移期间保留 Java 客户端和 Java Relay 作为行为对照和回滚基线，先完成 Rust 本地版，再完成跨实现联机互操作，最后由单独的发布决定切换默认客户端。自 2026-12-12 起，`feature/macroquad-migration` 是唯一后续开发基准；不再在旧 Java 实现中扩展新功能。
 
 目标结果：
 
@@ -55,10 +55,10 @@ Rust 迁移版本必须重新完成相同范围的桌面验收；headless 结果
 
 ### 3.1 分支
 
-- 基线：最新 `origin/main`，并快进到包含当前完整玩法的最新主线祖先提交。
-- 开发分支：`feature/macroquad-migration`。
+- 唯一后续开发基准：`origin/feature/macroquad-migration` 的最新提交。
+- 开发分支：`feature/macroquad-migration`。不得自动以旧 Java 默认分支覆盖迁移分支。
 - 每个阶段通过验证后立即推送到 `origin/feature/macroquad-migration`。
-- 不直接修改或推送 `main`。
+- 不直接修改默认分支或发布标签；最终切换须以阶段 6 验收为前提。
 - Java 客户端和 Relay 在 Rust 联机验收和切换评估完成前不得删除。
 
 ### 3.2 Rust 工作区
@@ -80,7 +80,7 @@ rust/
 
 `dual-client` 依赖 `dual-protocol` 和 `dual-sim`；`dual-relay` 依赖 `dual-protocol` 及网络运行时；`dual-sim` 不依赖 Macroquad、Tokio 或窗口库。
 
-每个独立可验收阶段单独提交，标题使用英文 Conventional Commit。测试失败、桌面验收未完成或包含无关修改时不得提交。
+每个独立可验收切片单独提交，标题使用英文 Conventional Commit。切片必须通过适用的自动化门禁，不得包含无关修改；真实窗口尚未验证时可提交通过自动化测试的切片，但不得将整个阶段标为完成或发布。
 
 ## 4. 目标架构
 
@@ -281,3 +281,11 @@ Docker 不可用时集成测试标记为未完成，不用 mock 或静态 fixtur
 - 真实窗口鼠标验收通过：音量 `100% → 50% → 100%`、静音按钮 `100% ↔ Muted`，以及 Back 返回正在运行的演示对局。
 - `M` 快捷键未能验收：Computer Use 输入 `m` 后被 Windows 中文输入法显示为候选输入，设置页音量未变化；按 Escape 清除候选后继续完成鼠标验收。该结果不判定为应用快捷键故障，需在英文输入模式下补测。
 - 本次只进行可恢复的设置交互，没有重启或重新编译客户端；验收结束时仍只保留该一个最新构建实例运行。
+
+### 2026-12-12（输入行为对齐与 Rust 自动化门禁）
+
+- 以 `a3a018c44275c2e8f666e2ef61305c25e82bd893` 为本轮基线；唯一后续开发路线调整为 Rust + Macroquad 客户端和 Rust + Tokio Relay。
+- Macroquad 鼠标输入只接受逻辑竞技场内的攻击按下和新瞄准目标；离开竞技场释放鼠标蓄力，重新进入时必须重新按下。留白区域保留最近一次有效瞄准点。补齐玩家一方向键移动和玩家二 TFGH 数字瞄准，阻止设置关闭同帧触发 R 重置。
+- 新增 4 项客户端回归测试。Sprite Linux x86_64 环境（Rust 1.99.1）执行格式检查、严格 Clippy、锁文件约束的 workspace 测试和 Release 构建均通过：客户端 28、协议 5、模拟器 29、Java 回放 3，共 65 项测试。
+- 添加 `.github/workflows/macroquad-ci.yml`，覆盖迁移分支相关 Rust 代码推送与 PR 的格式、lint、测试和 Release 构建。GitHub Actions 实际运行结果须另行核验。
+- 阶段 3 保持未完成；本次未进行真实窗口、物理音频设备和完整人机/本地双人验收。阶段 4 原生发布与阶段 5 Rust Relay/联机仍待实现。旧 Java 发布工作流未修改。

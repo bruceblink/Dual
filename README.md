@@ -1,8 +1,39 @@
 # Dual — 双人弓箭对战游戏
 
-一款用 Java + [Processing 4](https://processing.org/) 编写的**本地 / 联机**双人（或人机）弓箭对战小游戏。游戏采用 1280×720 的 16:9 确定性竞技场，默认完整等比输出到 1920×1080；两名角色用短弓快速骚扰、用长弓蓄力致命一击，先击杀对手者获胜。支持通过 Relay 服务器进行互联网联机对战。
+一款双人弓箭对战游戏，使用 Rust + [Macroquad](https://macroquad.rs/) 作为唯一后续客户端开发路线。竞技场使用 1280×720 的固定逻辑分辨率；短弓击退、长弓致命和箭矢拦截构成核心战斗机制。
 
-> `Dual` 当前保留 Java + Processing 基线，并在 `feature/macroquad-migration` 分支并行开发 Rust + Macroquad 客户端和 Rust Relay。Godot 项目 `dual-game-client` 是玩法和产品定位均独立的另一款游戏，不是 `Dual` 的正式版、迁移版或替代工程。玩法方向见 [游戏设计](docs/GAME_DESIGN.md)，操作与规则落地见 [玩法开发指导](docs/GAMEPLAY_IMPLEMENTATION_GUIDE.md)，Java 实施顺序见 [设计开发计划](docs/DEVELOPMENT_PLAN.md)，Macroquad 迁移细节见 [迁移计划](docs/01-macroquad-migration-plan.md)，项目边界见 [技术路线说明](docs/TECHNOLOGY_EVALUATION.md)。
+> 当前开发基准为 `feature/macroquad-migration`。Java + Processing 客户端及 Java Relay 仅作为迁移对照和回滚基线，不再承接新功能。Rust 客户端已经实现演示、人机、本地双人和两种场地；完整桌面验收、原生安装包及 Rust 联机仍待完成。Godot 项目 `dual-game-client` 是另一款独立游戏，不属于 Dual 的迁移路线。
+
+## Rust + Macroquad 快速开始
+
+安装 Rust 工具链（包含 Rustfmt 和 Clippy）。Linux 需要 ALSA 开发库（Debian/Ubuntu：`libasound2-dev` 和 `pkg-config`）。
+
+```bash
+cd rust
+cargo run --locked -p dual-client --release
+```
+
+默认进入 AI 演示。按 1、2、3 选择三档人机难度，按 4 进入本地双人，按 M 返回演示；C 切换场地，P 暂停，O 打开设置，R 重置或进入下一回合。玩家一使用 WASD 或方向键移动，鼠标瞄准，Z / 左键射短弓，X / 右键蓄力长弓。玩家二使用 IJKL 移动，TFGH 瞄准，B / V 攻击。留白区域不接受鼠标攻击或新的瞄准目标。
+
+从 `rust/` 执行验证：
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo build --locked --workspace --release
+```
+
+- `dual-sim`：独立确定性规则层。
+- `dual-protocol`：固定帧协议。
+- `dual-client`：Macroquad 客户端。
+- `dual-relay`：计划中的 Rust + Tokio Relay，尚未实现。
+
+迁移进度见 [Macroquad 迁移计划](docs/01-macroquad-migration-plan.md)，技术边界见 [技术路线说明](docs/TECHNOLOGY_EVALUATION.md)，玩法意图见 [游戏设计](docs/GAME_DESIGN.md)。
+
+## Java 历史基线（仅供对照）
+
+以下截图、按键、联机、Gradle 和安装包说明属于旧 Java 客户端，不代表当前 Rust 客户端已具备对应功能。
 
 ## 游戏界面
 

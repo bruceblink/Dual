@@ -113,6 +113,51 @@ impl PressEdges {
     }
 }
 
+/// Accepts mouse combat input only from the logical arena, not the letterbox.
+#[derive(Default)]
+struct PointerCombatInput {
+    aim_target: Option<WorldVec2>,
+    longbow_held: bool,
+}
+
+impl PointerCombatInput {
+    /// A drag outside the arena releases the mouse button; re-entry requires a fresh press.
+    fn sample(
+        &mut self,
+        point: Option<WorldVec2>,
+        shortbow_pressed: bool,
+        longbow_pressed: bool,
+        longbow_down: bool,
+    ) -> bool {
+        let Some(point) = point else {
+            self.release();
+            return false;
+        };
+        self.aim_target = Some(point);
+        self.longbow_held = longbow_down && (self.longbow_held || longbow_pressed);
+        shortbow_pressed
+    }
+
+    fn release(&mut self) {
+        self.longbow_held = false;
+    }
+
+    fn aim_angle(&self, origin: WorldVec2) -> Option<f32> {
+        self.aim_target
+            .map(|target| (target.y - origin.y).atan2(target.x - origin.x))
+    }
+}
+
+/// Resolves the second player's four independent digital aim keys.
+fn keyboard_aim_angle(up: bool, down: bool, left: bool, right: bool) -> Option<f32> {
+    if !(up || down || left || right) {
+        return None;
+    }
+    let horizontal = f32::from(right) - f32::from(left);
+    let vertical = f32::from(down) - f32::from(up);
+    Some(vertical.atan2(horizontal))
+}
+
 /// Captures Miniquad focus-loss notifications that Macroquad clears from held input.
 #[derive(Default)]
 struct WindowFocusEvents {
@@ -256,6 +301,13 @@ impl Viewport {
         )
     }
 
+    /// Rejects points in the letterbox, including the exclusive right/bottom edges.
+    fn arena_point(self, point: macroquad::math::Vec2) -> Option<WorldVec2> {
+        let world = self.screen_to_world(point);
+        ((0.0..ARENA_WIDTH).contains(&world.x) && (0.0..ARENA_HEIGHT).contains(&world.y))
+            .then_some(world)
+    }
+
     /// Scales one logical drawing dimension with the arena.
     fn logical_size(self, size: f32) -> f32 {
         size * self.scale
@@ -292,6 +344,7 @@ async fn main() {
     let mut demo_result_timer = DemoResultTimer::default();
     let mut round_start_timer = RoundStartTimer::default();
     let mut press_edges = PressEdges::default();
+    let mut pointer_input = PointerCombatInput::default();
     let mut focus_events = WindowFocusEvents::default();
     let focus_subscriber = macroquad::input::utils::register_input_subscriber();
 
@@ -304,6 +357,7 @@ async fn main() {
             }
             accumulator = 0.0;
             press_edges.clear();
+            pointer_input.release();
         }
         let settings_was_open = settings_open;
         let mut reset_match = false;
@@ -373,15 +427,28 @@ async fn main() {
                 demo_result_timer.reset();
                 round_start_timer.begin();
                 press_edges.clear();
+                pointer_input = PointerCombatInput::default();
             }
         }
 
-        if paused || settings_open || settings_was_open || round_start_timer.active {
+        if paused
+            || settings_open
+            || settings_was_open
+            || round_start_timer.active
+            || simulation.round_result().is_some()
+        {
             press_edges.clear();
+            pointer_input.release();
         } else {
+            let (mouse_x, mouse_y) = mouse_position();
+            let mouse_shortbow = pointer_input.sample(
+                viewport.arena_point(vec2(mouse_x, mouse_y)),
+                is_mouse_button_pressed(MouseButton::Left),
+                is_mouse_button_pressed(MouseButton::Right),
+                is_mouse_button_down(MouseButton::Right),
+            );
             press_edges.capture(
-                game_mode != GameMode::Demo
-                    && (is_key_pressed(KeyCode::Z) || is_mouse_button_pressed(MouseButton::Left)),
+                game_mode != GameMode::Demo && (is_key_pressed(KeyCode::Z) || mouse_shortbow),
                 game_mode == GameMode::LocalTwoPlayer && is_key_pressed(KeyCode::B),
             );
         }
@@ -402,7 +469,11 @@ async fn main() {
             let player_one_input = if let Some(ai) = &mut ai[0] {
                 ai.next_input(&snapshot)
             } else {
-                read_local_input(&snapshot, viewport, press_edges.take_player_one_shortbow())
+                read_local_input(
+                    &snapshot,
+                    &pointer_input,
+                    press_edges.take_player_one_shortbow(),
+                )
             };
             let player_two_input = if let Some(ai) = &mut ai[1] {
                 ai.next_input(&snapshot)
@@ -435,7 +506,7 @@ async fn main() {
             paused || settings_open || settings_was_open,
         );
 
-        if !settings_open && is_key_pressed(KeyCode::R) {
+        if !settings_open && !settings_was_open && is_key_pressed(KeyCode::R) {
             if simulation.round_result().is_some() && simulation.score().is_complete() {
                 simulation = new_simulation(arena);
                 ai = create_ai_pair(game_mode, difficulty, simulation.seed());
@@ -448,6 +519,7 @@ async fn main() {
             demo_result_timer.reset();
             round_start_timer.begin();
             press_edges.clear();
+            pointer_input.release();
         }
 
         let has_round_result = simulation.round_result().is_some();
@@ -466,6 +538,7 @@ async fn main() {
             demo_result_timer.reset();
             round_start_timer.begin();
             press_edges.clear();
+            pointer_input = PointerCombatInput::default();
         }
 
         round_start_timer.advance(
@@ -596,22 +669,18 @@ fn point_in_button(point: WorldVec2, center: WorldVec2, width: f32, height: f32)
 /// Samples movement, aim, and the already-latched shortbow edge for player one.
 fn read_local_input(
     snapshot: &FrameSnapshot,
-    viewport: Viewport,
+    pointer: &PointerCombatInput,
     shortbow_pressed: bool,
 ) -> PlayerInput {
-    let mouse = {
-        let (x, y) = mouse_position();
-        viewport.screen_to_world(vec2(x, y))
-    };
     let player = snapshot.players[Side::One.index()];
     PlayerInput {
-        up: is_key_down(KeyCode::W),
-        down: is_key_down(KeyCode::S),
-        left: is_key_down(KeyCode::A),
-        right: is_key_down(KeyCode::D),
+        up: is_key_down(KeyCode::W) || is_key_down(KeyCode::Up),
+        down: is_key_down(KeyCode::S) || is_key_down(KeyCode::Down),
+        left: is_key_down(KeyCode::A) || is_key_down(KeyCode::Left),
+        right: is_key_down(KeyCode::D) || is_key_down(KeyCode::Right),
         shortbow: shortbow_pressed,
-        longbow: is_key_down(KeyCode::X) || is_mouse_button_down(MouseButton::Right),
-        aim_angle: Some((mouse.y - player.position.y).atan2(mouse.x - player.position.x)),
+        longbow: is_key_down(KeyCode::X) || pointer.longbow_held,
+        aim_angle: pointer.aim_angle(player.position),
         intercept_aim: false,
     }
 }
@@ -625,7 +694,12 @@ fn read_local_opponent_input(shortbow_pressed: bool) -> PlayerInput {
         right: is_key_down(KeyCode::L),
         shortbow: shortbow_pressed,
         longbow: is_key_down(KeyCode::V),
-        aim_angle: None,
+        aim_angle: keyboard_aim_angle(
+            is_key_down(KeyCode::T),
+            is_key_down(KeyCode::G),
+            is_key_down(KeyCode::F),
+            is_key_down(KeyCode::H),
+        ),
         intercept_aim: false,
     }
 }
@@ -822,9 +896,9 @@ fn draw_hud(snapshot: &FrameSnapshot, viewport: Viewport, hud: HudState<'_>) {
     let controls = match hud.game_mode {
         GameMode::Demo => "DEMO: AI vs AI  |  1-3 vs AI  4 local duel  M demo  O settings",
         GameMode::VersusAi => {
-            "WASD move / mouse aim / Z or click: shortbow / X or right click: longbow  O settings"
+            "WASD / arrows move | mouse aim | Z / click shortbow | X / right click longbow"
         }
-        GameMode::LocalTwoPlayer => "P1: WASD / mouse / Z-X     P2: IJKL / B-V  O settings",
+        GameMode::LocalTwoPlayer => "P1: WASD / arrows, mouse, Z-X | P2: IJKL, TFGH aim, B-V",
     };
     draw_text(
         controls,
@@ -1058,6 +1132,89 @@ mod tests {
         let restored = viewport.screen_to_world(screen_point);
         assert!((restored.x - world_point.x).abs() < 0.001);
         assert!((restored.y - world_point.y).abs() < 0.001);
+    }
+
+    #[test]
+    fn viewport_rejects_both_letterbox_orientations_and_exclusive_edges() {
+        for (width, height) in [(1000.0, 800.0), (2000.0, 720.0)] {
+            let viewport = Viewport::for_size(width, height);
+            assert!(
+                viewport
+                    .arena_point(viewport.world_to_screen(WorldVec2::new(0.0, 0.0)))
+                    .is_some()
+            );
+            for outside in [
+                WorldVec2::new(-1.0, 100.0),
+                WorldVec2::new(100.0, -1.0),
+                WorldVec2::new(ARENA_WIDTH + 1.0, 100.0),
+                WorldVec2::new(100.0, ARENA_HEIGHT + 1.0),
+            ] {
+                assert!(
+                    viewport
+                        .arena_point(viewport.world_to_screen(outside))
+                        .is_none()
+                );
+            }
+        }
+        let viewport = Viewport::for_size(1280.0, 720.0);
+        assert!(viewport.arena_point(vec2(1280.0, 100.0)).is_none());
+        assert!(viewport.arena_point(vec2(100.0, 720.0)).is_none());
+    }
+
+    #[test]
+    fn pointer_rejects_letterbox_presses_and_retains_last_valid_aim() {
+        let mut pointer = PointerCombatInput::default();
+        let origin = WorldVec2::new(100.0, 100.0);
+        assert!(!pointer.sample(None, true, true, true));
+        assert!(!pointer.longbow_held);
+        assert_eq!(pointer.aim_angle(origin), None);
+        assert!(pointer.sample(Some(WorldVec2::new(200.0, 100.0)), true, false, false));
+        assert_eq!(pointer.aim_angle(origin), Some(0.0));
+        assert!(!pointer.sample(None, true, true, true));
+        assert_eq!(pointer.aim_angle(origin), Some(0.0));
+        assert!(!pointer.longbow_held);
+    }
+
+    #[test]
+    fn pointer_releases_drag_and_requires_a_fresh_press_after_reentry_or_pause() {
+        let mut pointer = PointerCombatInput::default();
+        let point = Some(WorldVec2::new(200.0, 100.0));
+        pointer.sample(point, false, true, true);
+        assert!(pointer.longbow_held);
+        pointer.sample(point, false, false, true);
+        assert!(pointer.longbow_held);
+        pointer.sample(None, false, false, true);
+        assert!(!pointer.longbow_held);
+        pointer.sample(point, false, false, true);
+        assert!(!pointer.longbow_held);
+        pointer.sample(point, false, true, true);
+        assert!(pointer.longbow_held);
+        pointer.release();
+        pointer.sample(point, false, false, true);
+        assert!(!pointer.longbow_held);
+        pointer.sample(point, false, true, true);
+        pointer.sample(point, false, false, false);
+        assert!(!pointer.longbow_held);
+    }
+
+    #[test]
+    fn second_player_digital_aim_supports_cardinal_and_diagonal_directions() {
+        use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+        assert_eq!(keyboard_aim_angle(false, false, false, false), None);
+        assert_eq!(keyboard_aim_angle(false, false, false, true), Some(0.0));
+        assert_eq!(
+            keyboard_aim_angle(true, false, false, false),
+            Some(-FRAC_PI_2)
+        );
+        assert_eq!(
+            keyboard_aim_angle(false, true, false, false),
+            Some(FRAC_PI_2)
+        );
+        assert_eq!(keyboard_aim_angle(false, false, true, false), Some(PI));
+        assert_eq!(
+            keyboard_aim_angle(true, false, false, true),
+            Some(-FRAC_PI_4)
+        );
     }
 
     #[test]
