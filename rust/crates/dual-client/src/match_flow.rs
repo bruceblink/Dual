@@ -213,6 +213,69 @@ mod tests {
     }
 
     #[test]
+    fn all_ai_difficulties_complete_matches_in_both_arenas() {
+        // A deterministic controller supplies the local side as a scripted test player.
+        // The actual VersusAi session still owns only side two.
+        const ROUND_FRAME_LIMIT: u64 = 60 * 180;
+        for choice in [
+            ModeChoice::Basic,
+            ModeChoice::Standard,
+            ModeChoice::Advanced,
+        ] {
+            for arena in [ArenaKind::Open, ArenaKind::CentralCover] {
+                let selection = MatchSelection { choice, arena };
+                let mut session = LocalMatch::new(selection);
+                let mut scripted_player =
+                    AiController::new(Side::One, AiDifficulty::Advanced, MATCH_SEED);
+                assert!(session.ai[0].is_none());
+                assert_eq!(
+                    session.ai[1].as_ref().unwrap().difficulty(),
+                    choice.difficulty()
+                );
+                for round in 1..=5 {
+                    while session.simulation().round_result().is_none()
+                        && session.simulation().frame() < ROUND_FRAME_LIMIT
+                    {
+                        session.step(|snapshot| {
+                            [scripted_player.next_input(snapshot), PlayerInput::empty()]
+                        });
+                    }
+                    let result = session.simulation().round_result().unwrap_or_else(|| {
+                        panic!("round did not finish: {choice:?} {arena:?} round {round}")
+                    });
+                    let score = session.simulation().score();
+                    assert_eq!(result.round_number(), round);
+                    assert_eq!(score.player_one_wins + score.player_two_wins, round);
+                    assert_eq!(result.match_complete(), score.is_complete());
+                    let terminal = session.simulation().snapshot();
+                    session.step(|_| panic!("finished round sampled local input"));
+                    assert_eq!(session.simulation().snapshot(), terminal);
+                    println!(
+                        "{choice:?} {arena:?} round {round}: {}:{} frames={} complete={}",
+                        score.player_one_wins,
+                        score.player_two_wins,
+                        terminal.frame,
+                        result.match_complete()
+                    );
+                    session.restart_or_advance();
+                    assert!(session.simulation().round_result().is_none());
+                    assert_eq!(session.simulation().frame(), 0);
+                    if result.match_complete() {
+                        assert_eq!(session.simulation().score().player_one_wins, 0);
+                        assert_eq!(session.simulation().score().player_two_wins, 0);
+                        break;
+                    }
+                    assert_eq!(session.simulation().score(), score);
+                    assert!(
+                        round < 5,
+                        "first-to-three match must be complete by round five"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn local_round_flow_retains_score_then_clears_completed_match() {
         let selection = MatchSelection {
             choice: ModeChoice::Local,

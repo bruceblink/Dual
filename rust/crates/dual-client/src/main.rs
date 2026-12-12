@@ -1,26 +1,27 @@
 use audio_feedback::AudioFeedback;
 use dual_sim::{
-    ARENA_HEIGHT, ARENA_WIDTH, ArenaKind, FPS, FrameSnapshot, PLAYER_BODY_SIZE, PlayerInput,
-    PlayerPhase, Side, Simulation, Vec2 as WorldVec2,
+    ARENA_HEIGHT, ARENA_WIDTH, ArenaKind, FPS, FrameSnapshot, PLAYER_BODY_SIZE, PlayerPhase, Side,
+    Simulation, Vec2 as WorldVec2,
 };
 use macroquad::prelude::*;
 use settings::AudioSettings;
-use std::collections::HashSet;
 
 mod aim_feedback;
 mod audio_feedback;
 mod combat_feedback;
 mod effects;
 mod hud;
+mod local_input;
 mod match_flow;
 mod mode_menu;
 mod settings;
 
 use combat_feedback::CombatFeedback;
 #[cfg(test)]
-use dual_sim::{AiController, AiDifficulty, SimulationConfig};
+use dual_sim::{AiController, AiDifficulty, PlayerInput, SimulationConfig};
 use effects::VisualEffects;
 use hud::TacticalFeedback;
+use local_input::{LocalInput, WindowInputEvents};
 use match_flow::{GameMode, LocalMatch, MatchSelection};
 #[cfg(test)]
 use match_flow::{MATCH_SEED, create_ai_pair};
@@ -28,7 +29,6 @@ use mode_menu::{MenuOutcome, ModeMenu};
 
 const LOGICAL_STEP_SECONDS: f32 = 1.0 / FPS as f32;
 const MAX_CATCH_UP_STEPS: usize = 8;
-const MAX_PRESS_EDGE_RENDER_FRAMES: u8 = 8;
 const DEMO_RESULT_DURATION_SECONDS: f32 = 3.0;
 const ROUND_START_COUNTDOWN_SECONDS: f32 = 3.0;
 /// Carries presentation-only state from the loop into the immutable-snapshot HUD.
@@ -53,148 +53,6 @@ enum SettingsPointerAction {
     DecreaseVolume,
     ToggleMute,
     IncreaseVolume,
-}
-
-/// Retains one-frame weapon presses until the next fixed simulation tick.
-#[derive(Default)]
-struct PressEdges {
-    player_one_shortbow: bool,
-    player_one_age: u8,
-    player_two_shortbow: bool,
-    player_two_age: u8,
-}
-
-impl PressEdges {
-    /// Queues render-frame edges. Intentional hit stop must not age a buffered shot.
-    fn capture(&mut self, player_one: bool, player_two: bool, hit_stopped: bool) {
-        Self::capture_one(
-            &mut self.player_one_shortbow,
-            &mut self.player_one_age,
-            player_one,
-            hit_stopped,
-        );
-        Self::capture_one(
-            &mut self.player_two_shortbow,
-            &mut self.player_two_age,
-            player_two,
-            hit_stopped,
-        );
-    }
-
-    fn capture_one(pending: &mut bool, age: &mut u8, pressed: bool, hit_stopped: bool) {
-        if pressed {
-            *pending = true;
-            *age = MAX_PRESS_EDGE_RENDER_FRAMES;
-        } else if *pending && !hit_stopped {
-            *age = age.saturating_sub(1);
-            if *age == 0 {
-                *pending = false;
-            }
-        }
-    }
-
-    /// Delivers a queued player-one shot once, then clears its pending edge.
-    fn take_player_one_shortbow(&mut self) -> bool {
-        let pressed = self.player_one_shortbow;
-        self.player_one_shortbow = false;
-        self.player_one_age = 0;
-        pressed
-    }
-
-    /// Delivers the queued player-two shot once, then clears its pending edge.
-    fn take_player_two_shortbow(&mut self) -> bool {
-        let pressed = self.player_two_shortbow;
-        self.player_two_shortbow = false;
-        self.player_two_age = 0;
-        pressed
-    }
-
-    /// Drops queued shots while paused or after changing/resetting a match.
-    fn clear(&mut self) {
-        self.player_one_shortbow = false;
-        self.player_one_age = 0;
-        self.player_two_shortbow = false;
-        self.player_two_age = 0;
-    }
-}
-
-/// Isolates held physical keys across inactive gameplay and focus transitions.
-#[derive(Default)]
-struct KeyboardCombatInput {
-    blocked: HashSet<KeyCode>,
-    down: HashSet<KeyCode>,
-    enabled: bool,
-}
-
-impl KeyboardCombatInput {
-    fn sample(&mut self, enabled: bool, mut down: HashSet<KeyCode>) {
-        self.blocked.retain(|key| down.contains(key));
-        if !enabled || !self.enabled {
-            self.blocked.extend(down.iter().copied());
-        }
-        self.enabled = enabled;
-        down.retain(|key| enabled && !self.blocked.contains(key));
-        self.down = down;
-    }
-
-    fn is_down(&self, key: KeyCode) -> bool {
-        self.down.contains(&key)
-    }
-
-    fn accepts_press(&self, key: KeyCode) -> bool {
-        self.enabled && !self.blocked.contains(&key)
-    }
-}
-
-/// Accepts mouse combat input only from the logical arena, not the letterbox.
-#[derive(Default)]
-struct PointerCombatInput {
-    aim_target: Option<WorldVec2>,
-    longbow_held: bool,
-}
-
-impl PointerCombatInput {
-    /// A drag outside the arena releases the mouse button; re-entry requires a fresh press.
-    fn sample(
-        &mut self,
-        point: Option<WorldVec2>,
-        shortbow_pressed: bool,
-        longbow_pressed: bool,
-        longbow_down: bool,
-    ) -> bool {
-        let Some(point) = point else {
-            self.release();
-            return false;
-        };
-        self.aim_target = Some(point);
-        self.longbow_held = longbow_down && (self.longbow_held || longbow_pressed);
-        shortbow_pressed
-    }
-
-    fn release(&mut self) {
-        self.longbow_held = false;
-    }
-
-    fn aim_angle(&self, origin: WorldVec2) -> Option<f32> {
-        self.aim_target
-            .map(|target| (target.y - origin.y).atan2(target.x - origin.x))
-    }
-}
-
-/// Resolves the second player's four independent digital aim keys.
-fn keyboard_aim_angle(up: bool, down: bool, left: bool, right: bool) -> Option<f32> {
-    if !(up || down || left || right) {
-        return None;
-    }
-    let horizontal = f32::from(right) - f32::from(left);
-    let vertical = f32::from(down) - f32::from(up);
-    Some(vertical.atan2(horizontal))
-}
-
-/// Captures Miniquad focus-loss notifications that Macroquad clears from held input.
-#[derive(Default)]
-struct WindowFocusEvents {
-    lost_focus: bool,
 }
 
 /// Keeps demo results visible briefly before automatically starting another match.
@@ -269,23 +127,6 @@ impl RoundStartTimer {
         }
         let remaining = ROUND_START_COUNTDOWN_SECONDS - self.elapsed_seconds;
         Some(remaining.ceil().clamp(1.0, 3.0) as u8)
-    }
-}
-
-impl WindowFocusEvents {
-    /// Consumes one focus-loss notification so the caller can pause exactly once.
-    fn take_lost_focus(&mut self) -> bool {
-        std::mem::take(&mut self.lost_focus)
-    }
-}
-
-impl macroquad::miniquad::EventHandler for WindowFocusEvents {
-    fn update(&mut self) {}
-
-    fn draw(&mut self) {}
-
-    fn window_minimized_event(&mut self) {
-        self.lost_focus = true;
     }
 }
 
@@ -374,26 +215,25 @@ async fn main() {
     let mut tactical_feedback = TacticalFeedback::default();
     let mut demo_result_timer = DemoResultTimer::default();
     let mut round_start_timer = RoundStartTimer::default();
-    let mut press_edges = PressEdges::default();
-    let mut pointer_input = PointerCombatInput::default();
-    let mut keyboard_input = KeyboardCombatInput::default();
-    let mut focus_events = WindowFocusEvents::default();
+    let mut local_input = LocalInput::default();
+    let mut window_input = WindowInputEvents::default();
     let focus_subscriber = macroquad::input::utils::register_input_subscriber();
 
     loop {
         let viewport = Viewport::from_window();
         let game_mode = session.selection().choice.mode();
         let mode_menu_was_open = mode_menu.is_some();
-        macroquad::input::utils::repeat_all_miniquad_input(&mut focus_events, focus_subscriber);
-        let focus_lost = focus_events.take_lost_focus();
+        window_input.begin_frame();
+        macroquad::input::utils::repeat_all_miniquad_input(&mut window_input, focus_subscriber);
+        let focus_lost = window_input.take_lost_focus();
+        let accepts_window_commands = window_input.focused() && !focus_lost;
         let pause_was_active = paused;
         if focus_lost {
             if should_pause_on_focus_loss(game_mode) {
                 paused = true;
             }
             accumulator = 0.0;
-            press_edges.clear();
-            pointer_input.release();
+            local_input.clear_actions();
         }
         let settings_was_open = settings_open;
         let mut reset_round = false;
@@ -404,8 +244,8 @@ async fn main() {
         } else {
             None
         };
-        if focus_lost {
-            // Do not dispatch presentation commands on a focus-loss frame.
+        if !accepts_window_commands {
+            // Do not dispatch presentation commands while unfocused or on a focus-loss frame.
         } else if let Some(menu) = &mut mode_menu {
             let action = menu
                 .keyboard_action()
@@ -441,21 +281,20 @@ async fn main() {
                 }
             }
             accumulator = 0.0;
-            press_edges.clear();
+            local_input.clear_actions();
         } else if is_key_pressed(KeyCode::O)
             || settings_pointer_action(viewport, false) == Some(SettingsPointerAction::Open)
         {
             settings_open = true;
             accumulator = 0.0;
-            press_edges.clear();
+            local_input.clear_actions();
         } else if is_key_pressed(KeyCode::Tab) || mode_menu::open_button_hit(click_point) {
             mode_menu = Some(ModeMenu::new(session.selection()));
         } else {
             if is_key_pressed(KeyCode::P) {
                 paused = !paused;
                 accumulator = 0.0;
-                press_edges.clear();
-                pointer_input.release();
+                local_input.clear_actions();
             } else if !paused {
                 let mut selection = session.selection();
                 let choice = mode_menu::shortcut_choice();
@@ -483,8 +322,7 @@ async fn main() {
             accumulator = 0.0;
             demo_result_timer.reset();
             round_start_timer.begin();
-            press_edges.clear();
-            pointer_input = PointerCombatInput::default();
+            local_input.reset_round();
         }
 
         let game_mode = session.selection().choice.mode();
@@ -507,28 +345,14 @@ async fn main() {
         let combat_active = should_advance_simulation(paused, transition_freeze)
             && !round_start_timer.active
             && session.simulation().round_result().is_none();
-        let local_input_active = combat_active && !focus_lost && game_mode != GameMode::Demo;
-        keyboard_input.sample(local_input_active, get_keys_down());
-        if !local_input_active {
-            press_edges.clear();
-            pointer_input.release();
-        } else {
-            let (mouse_x, mouse_y) = mouse_position();
-            let mouse_shortbow = pointer_input.sample(
-                viewport.arena_point(vec2(mouse_x, mouse_y)),
-                is_mouse_button_pressed(MouseButton::Left),
-                is_mouse_button_pressed(MouseButton::Right),
-                is_mouse_button_down(MouseButton::Right),
-            );
-            press_edges.capture(
-                (keyboard_input.accepts_press(KeyCode::Z) && is_key_pressed(KeyCode::Z))
-                    || mouse_shortbow,
-                game_mode == GameMode::LocalTwoPlayer
-                    && keyboard_input.accepts_press(KeyCode::B)
-                    && is_key_pressed(KeyCode::B),
-                combat_feedback.hit_stopped(),
-            );
-        }
+        let local_input_active =
+            combat_active && accepts_window_commands && game_mode != GameMode::Demo;
+        local_input.sample(
+            local_input_active,
+            game_mode,
+            combat_feedback.hit_stopped(),
+            window_input.frame(viewport),
+        );
 
         let was_hit_stopped = combat_feedback.hit_stopped();
         let was_lethal_freezing = combat_feedback.lethal_freezing();
@@ -544,27 +368,7 @@ async fn main() {
             accumulator,
             steps,
         ) {
-            session.step(|snapshot| {
-                let player_one_input = if game_mode != GameMode::Demo {
-                    read_local_input(
-                        snapshot,
-                        &pointer_input,
-                        &keyboard_input,
-                        press_edges.take_player_one_shortbow(),
-                    )
-                } else {
-                    PlayerInput::empty()
-                };
-                let player_two_input = if game_mode == GameMode::LocalTwoPlayer {
-                    read_local_opponent_input(
-                        &keyboard_input,
-                        press_edges.take_player_two_shortbow(),
-                    )
-                } else {
-                    PlayerInput::empty()
-                };
-                [player_one_input, player_two_input]
-            });
+            session.step(|snapshot| local_input.next_inputs(snapshot, game_mode));
             let simulation = session.simulation();
             let snapshot = simulation.snapshot();
             visual_effects.advance(&snapshot);
@@ -578,8 +382,7 @@ async fn main() {
         }
         if session.simulation().round_result().is_some() {
             accumulator = 0.0;
-            press_edges.clear();
-            pointer_input.release();
+            local_input.clear_actions();
         } else if combat_feedback.hit_stopped() {
             // Never repay wall-clock hit stop as extra deterministic steps.
             accumulator = 0.0;
@@ -623,8 +426,7 @@ async fn main() {
             accumulator = 0.0;
             demo_result_timer.reset();
             round_start_timer.begin();
-            press_edges.clear();
-            pointer_input = PointerCombatInput::default();
+            local_input.reset_round();
         }
 
         round_start_timer.advance(get_frame_time(), paused || transition_freeze);
@@ -720,48 +522,6 @@ fn settings_pointer_action(
 fn point_in_button(point: WorldVec2, center: WorldVec2, width: f32, height: f32) -> bool {
     (center.x - width * 0.5..=center.x + width * 0.5).contains(&point.x)
         && (center.y - height * 0.5..=center.y + height * 0.5).contains(&point.y)
-}
-
-/// Samples movement, aim, and the already-latched shortbow edge for player one.
-fn read_local_input(
-    snapshot: &FrameSnapshot,
-    pointer: &PointerCombatInput,
-    keyboard: &KeyboardCombatInput,
-    shortbow_pressed: bool,
-) -> PlayerInput {
-    let player = snapshot.players[Side::One.index()];
-    PlayerInput {
-        up: keyboard.is_down(KeyCode::W) || keyboard.is_down(KeyCode::Up),
-        down: keyboard.is_down(KeyCode::S) || keyboard.is_down(KeyCode::Down),
-        left: keyboard.is_down(KeyCode::A) || keyboard.is_down(KeyCode::Left),
-        right: keyboard.is_down(KeyCode::D) || keyboard.is_down(KeyCode::Right),
-        shortbow: shortbow_pressed,
-        longbow: keyboard.is_down(KeyCode::X) || pointer.longbow_held,
-        aim_angle: pointer.aim_angle(player.position),
-        intercept_aim: false,
-    }
-}
-
-/// Maps IJKL/B/V controls to the same input intent used by AI and network players.
-fn read_local_opponent_input(
-    keyboard: &KeyboardCombatInput,
-    shortbow_pressed: bool,
-) -> PlayerInput {
-    PlayerInput {
-        up: keyboard.is_down(KeyCode::I),
-        down: keyboard.is_down(KeyCode::K),
-        left: keyboard.is_down(KeyCode::J),
-        right: keyboard.is_down(KeyCode::L),
-        shortbow: shortbow_pressed,
-        longbow: keyboard.is_down(KeyCode::V),
-        aim_angle: keyboard_aim_angle(
-            keyboard.is_down(KeyCode::T),
-            keyboard.is_down(KeyCode::G),
-            keyboard.is_down(KeyCode::F),
-            keyboard.is_down(KeyCode::H),
-        ),
-        intercept_aim: false,
-    }
 }
 
 /// Renders a frame snapshot without changing simulation state.
@@ -1283,99 +1043,6 @@ mod tests {
     }
 
     #[test]
-    fn pointer_rejects_letterbox_presses_and_retains_last_valid_aim() {
-        let mut pointer = PointerCombatInput::default();
-        let origin = WorldVec2::new(100.0, 100.0);
-        assert!(!pointer.sample(None, true, true, true));
-        assert!(!pointer.longbow_held);
-        assert_eq!(pointer.aim_angle(origin), None);
-        assert!(pointer.sample(Some(WorldVec2::new(200.0, 100.0)), true, false, false));
-        assert_eq!(pointer.aim_angle(origin), Some(0.0));
-        assert!(!pointer.sample(None, true, true, true));
-        assert_eq!(pointer.aim_angle(origin), Some(0.0));
-        assert!(!pointer.longbow_held);
-    }
-
-    #[test]
-    fn pointer_releases_drag_and_requires_a_fresh_press_after_reentry_or_pause() {
-        let mut pointer = PointerCombatInput::default();
-        let point = Some(WorldVec2::new(200.0, 100.0));
-        pointer.sample(point, false, true, true);
-        assert!(pointer.longbow_held);
-        pointer.sample(point, false, false, true);
-        assert!(pointer.longbow_held);
-        pointer.sample(None, false, false, true);
-        assert!(!pointer.longbow_held);
-        pointer.sample(point, false, false, true);
-        assert!(!pointer.longbow_held);
-        pointer.sample(point, false, true, true);
-        assert!(pointer.longbow_held);
-        pointer.release();
-        pointer.sample(point, false, false, true);
-        assert!(!pointer.longbow_held);
-        pointer.sample(point, false, true, true);
-        pointer.sample(point, false, false, false);
-        assert!(!pointer.longbow_held);
-    }
-
-    #[test]
-    fn second_player_digital_aim_supports_cardinal_and_diagonal_directions() {
-        use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
-        assert_eq!(keyboard_aim_angle(false, false, false, false), None);
-        assert_eq!(keyboard_aim_angle(false, false, false, true), Some(0.0));
-        assert_eq!(
-            keyboard_aim_angle(true, false, false, false),
-            Some(-FRAC_PI_2)
-        );
-        assert_eq!(
-            keyboard_aim_angle(false, true, false, false),
-            Some(FRAC_PI_2)
-        );
-        assert_eq!(keyboard_aim_angle(false, false, true, false), Some(PI));
-        assert_eq!(
-            keyboard_aim_angle(true, false, false, true),
-            Some(-FRAC_PI_4)
-        );
-    }
-
-    #[test]
-    fn held_keyboard_inputs_require_release_after_pause_and_countdown() {
-        let mut input = KeyboardCombatInput::default();
-        let held = HashSet::from([KeyCode::W, KeyCode::X, KeyCode::I, KeyCode::V]);
-        input.sample(false, held.clone());
-        input.sample(true, held.clone());
-        for key in &held {
-            assert!(!input.is_down(*key));
-            assert!(!input.accepts_press(*key));
-        }
-        // Releasing one key rearms only that key; other keys remain isolated.
-        input.sample(true, HashSet::from([KeyCode::X, KeyCode::I, KeyCode::V]));
-        input.sample(true, held.clone());
-        assert!(input.is_down(KeyCode::W));
-        assert!(!input.is_down(KeyCode::X));
-        input.sample(false, held.clone());
-        input.sample(true, held);
-        assert!(!input.is_down(KeyCode::W));
-        input.sample(true, HashSet::new());
-        input.sample(true, HashSet::from([KeyCode::X, KeyCode::V]));
-        assert!(input.is_down(KeyCode::X));
-        assert!(input.is_down(KeyCode::V));
-    }
-
-    #[test]
-    fn keyboard_gate_does_not_deliver_shots_from_inactive_frames() {
-        let mut input = KeyboardCombatInput::default();
-        input.sample(false, HashSet::from([KeyCode::Z, KeyCode::B]));
-        assert!(!input.accepts_press(KeyCode::Z));
-        input.sample(true, HashSet::from([KeyCode::Z, KeyCode::B]));
-        assert!(!input.accepts_press(KeyCode::Z));
-        assert!(!input.accepts_press(KeyCode::B));
-        input.sample(true, HashSet::new());
-        assert!(input.accepts_press(KeyCode::Z));
-        assert!(input.accepts_press(KeyCode::B));
-    }
-
-    #[test]
     fn fixed_step_stops_at_round_result_even_with_remaining_catch_up_budget() {
         let accumulated = LOGICAL_STEP_SECONDS * 5.0;
         assert!(can_step_combat(true, false, accumulated, 0));
@@ -1436,61 +1103,6 @@ mod tests {
             player_labels(GameMode::LocalTwoPlayer),
             ("PLAYER 1", "PLAYER 2")
         );
-    }
-
-    #[test]
-    fn queued_weapon_presses_survive_until_one_fixed_tick() {
-        let mut edges = PressEdges::default();
-        edges.capture(true, true, false);
-        assert!(edges.take_player_one_shortbow());
-        assert!(!edges.take_player_one_shortbow());
-        assert!(edges.take_player_two_shortbow());
-        assert!(!edges.take_player_two_shortbow());
-    }
-
-    #[test]
-    fn clearing_pressed_edges_drops_paused_or_reset_shots() {
-        let mut edges = PressEdges::default();
-        edges.capture(true, true, false);
-        edges.clear();
-        assert!(!edges.take_player_one_shortbow());
-        assert!(!edges.take_player_two_shortbow());
-    }
-
-    #[test]
-    fn hit_stop_preserves_buffered_shots_without_replaying_them() {
-        let mut edges = PressEdges::default();
-        edges.capture(true, false, false);
-        for _ in 0..32 {
-            edges.capture(false, false, true);
-        }
-        edges.capture(false, true, true);
-        for _ in 0..32 {
-            edges.capture(false, false, true);
-        }
-        edges.capture(false, false, false);
-        assert!(edges.take_player_one_shortbow());
-        assert!(edges.take_player_two_shortbow());
-        assert!(!edges.take_player_one_shortbow());
-        assert!(!edges.take_player_two_shortbow());
-    }
-
-    #[test]
-    fn queued_weapon_press_expires_after_a_stalled_fixed_step() {
-        let mut edges = PressEdges::default();
-        edges.capture(true, false, false);
-        for _ in 0..MAX_PRESS_EDGE_RENDER_FRAMES {
-            edges.capture(false, false, false);
-        }
-        assert!(!edges.take_player_one_shortbow());
-    }
-
-    #[test]
-    fn window_focus_loss_is_reported_once_to_the_pause_loop() {
-        let mut events = WindowFocusEvents::default();
-        macroquad::miniquad::EventHandler::window_minimized_event(&mut events);
-        assert!(events.take_lost_focus());
-        assert!(!events.take_lost_focus());
     }
 
     #[test]
