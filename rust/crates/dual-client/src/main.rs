@@ -1,12 +1,13 @@
 use audio_feedback::AudioFeedback;
 use dual_sim::{
     ARENA_HEIGHT, ARENA_WIDTH, ArenaKind, FPS, FrameSnapshot, PLAYER_BODY_SIZE, PlayerInput,
-    PlayerPhase, Side, SimEvent, Simulation, Vec2 as WorldVec2,
+    PlayerPhase, Side, Simulation, Vec2 as WorldVec2,
 };
 use macroquad::prelude::*;
 use settings::AudioSettings;
 use std::collections::HashSet;
 
+mod aim_feedback;
 mod audio_feedback;
 mod effects;
 mod hud;
@@ -486,6 +487,16 @@ async fn main() {
             || pause_was_active
             || mode_menu.is_some()
             || mode_menu_was_open;
+        if let Some(audio) = &audio_feedback {
+            audio.set_volume(audio_settings.volume());
+            if reset_round
+                || (!pause_was_active && paused)
+                || (!settings_was_open && settings_open)
+                || (!mode_menu_was_open && mode_menu.is_some())
+            {
+                audio.clear();
+            }
+        }
         let combat_active = should_advance_simulation(paused, transition_freeze)
             && !round_start_timer.active
             && session.simulation().round_result().is_none();
@@ -547,14 +558,8 @@ async fn main() {
             let simulation = session.simulation();
             visual_effects.advance(&simulation.snapshot());
             tactical_feedback.record(simulation.events());
-            if simulation.events().contains(&SimEvent::LongbowChargeReady {
-                attacker: Side::One,
-            }) || simulation.events().contains(&SimEvent::LongbowChargeReady {
-                attacker: Side::Two,
-            }) {
-                if let Some(audio_feedback) = &audio_feedback {
-                    audio_feedback.play_charge_ready(audio_settings.volume());
-                }
+            if let Some(audio) = &audio_feedback {
+                audio.play_events(simulation.events());
             }
             accumulator -= LOGICAL_STEP_SECONDS;
             steps += 1;
@@ -743,6 +748,17 @@ fn draw_snapshot(
     if simulation.config().arena == ArenaKind::CentralCover {
         draw_cover(viewport);
     }
+    if snapshot.round_result.is_none() {
+        for player in snapshot.players {
+            aim_feedback::draw_feedback(
+                player,
+                snapshot.players[player.side.opponent().index()],
+                simulation.config().arena,
+                simulation.has_tactical_opening(player.side),
+                viewport,
+            );
+        }
+    }
     for arrow in &snapshot.arrows {
         draw_arrow(*arrow, viewport);
     }
@@ -869,7 +885,7 @@ fn draw_player(
         viewport.logical_size(2.0),
         outline,
     );
-    if phase != PlayerPhase::Dead {
+    if !matches!(phase, PlayerPhase::Dead | PlayerPhase::LongbowCharge) {
         let aim =
             viewport.world_to_screen(position.plus(WorldVec2::from_angle(aim_angle).scale(60.0)));
         draw_line(
@@ -877,11 +893,7 @@ fn draw_player(
             center.y,
             aim.x,
             aim.y,
-            viewport.logical_size(if phase == PlayerPhase::LongbowCharge {
-                3.0
-            } else {
-                1.0
-            }),
+            viewport.logical_size(1.0),
             if phase == PlayerPhase::Damaged {
                 YELLOW
             } else {

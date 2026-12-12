@@ -1,4 +1,4 @@
-use dual_sim::{FrameSnapshot, Side, SimEvent, TacticalEventKind, Vec2};
+use dual_sim::{FrameSnapshot, SimEvent, TacticalEventKind, Vec2};
 use macroquad::prelude::{Color, DrawRectangleParams, draw_circle_lines, draw_rectangle_ex, vec2};
 
 const PARTICLE_FRICTION: f32 = 0.98;
@@ -36,7 +36,7 @@ impl VisualEffects {
                 SimEvent::ShortbowFired { attacker } => {
                     self.spawn_weapon_burst(
                         snapshot.players[attacker.index()].position,
-                        *attacker,
+                        snapshot.players[attacker.index()].aim_angle,
                         5,
                         Color::from_rgba(224, 232, 240, 255),
                     );
@@ -44,7 +44,7 @@ impl VisualEffects {
                 SimEvent::LongbowFired { attacker } => {
                     self.spawn_weapon_burst(
                         snapshot.players[attacker.index()].position,
-                        *attacker,
+                        snapshot.players[attacker.index()].aim_angle,
                         14,
                         Color::from_rgba(232, 96, 88, 255),
                     );
@@ -150,12 +150,13 @@ impl VisualEffects {
         }
     }
 
-    fn spawn_weapon_burst(&mut self, position: Vec2, attacker: Side, count: usize, color: Color) {
-        let player_angle = if attacker == Side::One {
-            -std::f32::consts::FRAC_PI_2
-        } else {
-            std::f32::consts::FRAC_PI_2
-        };
+    fn spawn_weapon_burst(
+        &mut self,
+        position: Vec2,
+        player_angle: f32,
+        count: usize,
+        color: Color,
+    ) {
         for _ in 0..count {
             let spread = (self.next_unit() - 0.5) * std::f32::consts::FRAC_PI_2;
             let speed = 1.0 + self.next_unit() * 3.0;
@@ -421,6 +422,23 @@ mod tests {
 
         assert_eq!(repeated, once);
         assert!(!once.particles.is_empty());
+    }
+
+    #[test]
+    fn weapon_burst_follows_snapshot_aim_not_spawn_side() {
+        let simulation = Simulation::new(SimulationConfig::default(), 17);
+        let mut snapshot = simulation.snapshot();
+        snapshot.players[0].aim_angle = 0.0;
+        snapshot.events = vec![SimEvent::ShortbowFired {
+            attacker: dual_sim::Side::One,
+        }];
+        let mut effects = VisualEffects::default();
+        effects.advance(&snapshot);
+        assert_eq!(effects.particles.len(), 5);
+        for particle in effects.particles {
+            assert!(particle.position.x > snapshot.players[0].position.x + 18.0);
+            assert!(particle.velocity.x > 0.0);
+        }
     }
 
     #[test]
