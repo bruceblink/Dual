@@ -6,6 +6,7 @@ use dual_sim::{
 };
 use macroquad::prelude::*;
 use settings::AudioSettings;
+use std::collections::HashSet;
 
 mod audio_feedback;
 mod effects;
@@ -110,6 +111,34 @@ impl PressEdges {
         self.player_one_age = 0;
         self.player_two_shortbow = false;
         self.player_two_age = 0;
+    }
+}
+
+/// Isolates held physical keys across inactive gameplay and focus transitions.
+#[derive(Default)]
+struct KeyboardCombatInput {
+    blocked: HashSet<KeyCode>,
+    down: HashSet<KeyCode>,
+    enabled: bool,
+}
+
+impl KeyboardCombatInput {
+    fn sample(&mut self, enabled: bool, mut down: HashSet<KeyCode>) {
+        self.blocked.retain(|key| down.contains(key));
+        if !enabled || !self.enabled {
+            self.blocked.extend(down.iter().copied());
+        }
+        self.enabled = enabled;
+        down.retain(|key| enabled && !self.blocked.contains(key));
+        self.down = down;
+    }
+
+    fn is_down(&self, key: KeyCode) -> bool {
+        self.down.contains(&key)
+    }
+
+    fn accepts_press(&self, key: KeyCode) -> bool {
+        self.enabled && !self.blocked.contains(&key)
     }
 }
 
@@ -345,13 +374,16 @@ async fn main() {
     let mut round_start_timer = RoundStartTimer::default();
     let mut press_edges = PressEdges::default();
     let mut pointer_input = PointerCombatInput::default();
+    let mut keyboard_input = KeyboardCombatInput::default();
     let mut focus_events = WindowFocusEvents::default();
     let focus_subscriber = macroquad::input::utils::register_input_subscriber();
 
     loop {
         let viewport = Viewport::from_window();
         macroquad::input::utils::repeat_all_miniquad_input(&mut focus_events, focus_subscriber);
-        if focus_events.take_lost_focus() {
+        let focus_lost = focus_events.take_lost_focus();
+        let pause_was_active = paused;
+        if focus_lost {
             if should_pause_on_focus_loss(game_mode) {
                 paused = true;
             }
@@ -387,35 +419,39 @@ async fn main() {
             settings_open = true;
             accumulator = 0.0;
             press_edges.clear();
-        } else {
+        } else if !focus_lost {
             if is_key_pressed(KeyCode::P) {
                 paused = !paused;
-            }
-            if is_key_pressed(KeyCode::Key1) {
-                difficulty = AiDifficulty::Basic;
-                game_mode = GameMode::VersusAi;
-                reset_match = true;
-            } else if is_key_pressed(KeyCode::Key2) {
-                difficulty = AiDifficulty::Standard;
-                game_mode = GameMode::VersusAi;
-                reset_match = true;
-            } else if is_key_pressed(KeyCode::Key3) {
-                difficulty = AiDifficulty::Advanced;
-                game_mode = GameMode::VersusAi;
-                reset_match = true;
-            } else if is_key_pressed(KeyCode::Key4) {
-                game_mode = GameMode::LocalTwoPlayer;
-                reset_match = true;
-            } else if is_key_pressed(KeyCode::M) {
-                game_mode = GameMode::Demo;
-                reset_match = true;
-            }
-            if is_key_pressed(KeyCode::C) {
-                arena = match arena {
-                    ArenaKind::Open => ArenaKind::CentralCover,
-                    ArenaKind::CentralCover => ArenaKind::Open,
-                };
-                reset_match = true;
+                accumulator = 0.0;
+                press_edges.clear();
+                pointer_input.release();
+            } else if !paused {
+                if is_key_pressed(KeyCode::Key1) {
+                    difficulty = AiDifficulty::Basic;
+                    game_mode = GameMode::VersusAi;
+                    reset_match = true;
+                } else if is_key_pressed(KeyCode::Key2) {
+                    difficulty = AiDifficulty::Standard;
+                    game_mode = GameMode::VersusAi;
+                    reset_match = true;
+                } else if is_key_pressed(KeyCode::Key3) {
+                    difficulty = AiDifficulty::Advanced;
+                    game_mode = GameMode::VersusAi;
+                    reset_match = true;
+                } else if is_key_pressed(KeyCode::Key4) {
+                    game_mode = GameMode::LocalTwoPlayer;
+                    reset_match = true;
+                } else if is_key_pressed(KeyCode::M) {
+                    game_mode = GameMode::Demo;
+                    reset_match = true;
+                }
+                if is_key_pressed(KeyCode::C) {
+                    arena = match arena {
+                        ArenaKind::Open => ArenaKind::CentralCover,
+                        ArenaKind::CentralCover => ArenaKind::Open,
+                    };
+                    reset_match = true;
+                }
             }
             if reset_match {
                 simulation = new_simulation(arena);
@@ -431,12 +467,37 @@ async fn main() {
             }
         }
 
-        if paused
-            || settings_open
-            || settings_was_open
-            || round_start_timer.active
-            || simulation.round_result().is_some()
+        if !reset_match
+            && !paused
+            && !pause_was_active
+            && !focus_lost
+            && !settings_open
+            && !settings_was_open
+            && is_key_pressed(KeyCode::R)
         {
+            if simulation.round_result().is_some() && simulation.score().is_complete() {
+                simulation = new_simulation(arena);
+                ai = create_ai_pair(game_mode, difficulty, simulation.seed());
+            } else {
+                simulation.reset_round();
+            }
+            visual_effects.clear();
+            tactical_feedback.clear();
+            accumulator = 0.0;
+            demo_result_timer.reset();
+            round_start_timer.begin();
+            press_edges.clear();
+            pointer_input = PointerCombatInput::default();
+        }
+
+        // Treat both opening and closing an overlay as non-combat frames.
+        let transition_freeze = settings_open || settings_was_open || pause_was_active;
+        let combat_active = should_advance_simulation(paused, transition_freeze)
+            && !round_start_timer.active
+            && simulation.round_result().is_none();
+        let local_input_active = combat_active && !focus_lost && game_mode != GameMode::Demo;
+        keyboard_input.sample(local_input_active, get_keys_down());
+        if !local_input_active {
             press_edges.clear();
             pointer_input.release();
         } else {
@@ -448,23 +509,26 @@ async fn main() {
                 is_mouse_button_down(MouseButton::Right),
             );
             press_edges.capture(
-                game_mode != GameMode::Demo && (is_key_pressed(KeyCode::Z) || mouse_shortbow),
-                game_mode == GameMode::LocalTwoPlayer && is_key_pressed(KeyCode::B),
+                (keyboard_input.accepts_press(KeyCode::Z) && is_key_pressed(KeyCode::Z))
+                    || mouse_shortbow,
+                game_mode == GameMode::LocalTwoPlayer
+                    && keyboard_input.accepts_press(KeyCode::B)
+                    && is_key_pressed(KeyCode::B),
             );
         }
 
-        let settings_transition_freeze = settings_open || settings_was_open;
-        if should_advance_simulation(paused, settings_transition_freeze)
-            && !round_start_timer.active
-        {
-            accumulator += get_frame_time().min(0.25);
+        if combat_active {
+            accumulator += get_frame_time().clamp(0.0, 0.25);
+        } else {
+            accumulator = 0.0;
         }
         let mut steps = 0;
-        while should_advance_simulation(paused, settings_transition_freeze)
-            && !round_start_timer.active
-            && accumulator >= LOGICAL_STEP_SECONDS
-            && steps < MAX_CATCH_UP_STEPS
-        {
+        while can_step_combat(
+            combat_active,
+            simulation.round_result().is_some(),
+            accumulator,
+            steps,
+        ) {
             let snapshot = simulation.snapshot();
             let player_one_input = if let Some(ai) = &mut ai[0] {
                 ai.next_input(&snapshot)
@@ -472,13 +536,14 @@ async fn main() {
                 read_local_input(
                     &snapshot,
                     &pointer_input,
+                    &keyboard_input,
                     press_edges.take_player_one_shortbow(),
                 )
             };
             let player_two_input = if let Some(ai) = &mut ai[1] {
                 ai.next_input(&snapshot)
             } else if game_mode == GameMode::LocalTwoPlayer {
-                read_local_opponent_input(press_edges.take_player_two_shortbow())
+                read_local_opponent_input(&keyboard_input, press_edges.take_player_two_shortbow())
             } else {
                 PlayerInput::empty()
             };
@@ -497,36 +562,21 @@ async fn main() {
             accumulator -= LOGICAL_STEP_SECONDS;
             steps += 1;
         }
-        if steps == MAX_CATCH_UP_STEPS {
+        if simulation.round_result().is_some() {
+            accumulator = 0.0;
+            press_edges.clear();
+            pointer_input.release();
+        } else if steps == MAX_CATCH_UP_STEPS {
             accumulator = accumulator.min(LOGICAL_STEP_SECONDS);
         }
 
-        tactical_feedback.advance(
-            get_frame_time(),
-            paused || settings_open || settings_was_open,
-        );
-
-        if !settings_open && !settings_was_open && is_key_pressed(KeyCode::R) {
-            if simulation.round_result().is_some() && simulation.score().is_complete() {
-                simulation = new_simulation(arena);
-                ai = create_ai_pair(game_mode, difficulty, simulation.seed());
-            } else {
-                simulation.reset_round();
-            }
-            visual_effects.clear();
-            tactical_feedback.clear();
-            accumulator = 0.0;
-            demo_result_timer.reset();
-            round_start_timer.begin();
-            press_edges.clear();
-            pointer_input.release();
-        }
+        tactical_feedback.advance(get_frame_time(), paused || transition_freeze);
 
         let has_round_result = simulation.round_result().is_some();
         if demo_result_timer.update(
             game_mode,
             has_round_result,
-            paused || settings_open || settings_was_open,
+            paused || transition_freeze,
             get_frame_time(),
         ) {
             simulation = new_simulation(arena);
@@ -541,10 +591,7 @@ async fn main() {
             pointer_input = PointerCombatInput::default();
         }
 
-        round_start_timer.advance(
-            get_frame_time(),
-            paused || settings_open || settings_was_open,
-        );
+        round_start_timer.advance(get_frame_time(), paused || transition_freeze);
 
         clear_background(Color::from_rgba(24, 28, 36, 255));
         let mode_label = match game_mode {
@@ -606,6 +653,11 @@ fn new_simulation(arena: ArenaKind) -> Simulation {
 /// Settings and pause overlays both freeze rule time without changing match state.
 fn should_advance_simulation(paused: bool, settings_open: bool) -> bool {
     !paused && !settings_open
+}
+
+/// No frozen or terminal frame may be processed again by a catch-up tick.
+fn can_step_combat(active: bool, finished: bool, accumulator: f32, steps: usize) -> bool {
+    active && !finished && accumulator >= LOGICAL_STEP_SECONDS && steps < MAX_CATCH_UP_STEPS
 }
 
 /// Demo playback continues through focus changes; only active local matches auto-pause.
@@ -670,35 +722,39 @@ fn point_in_button(point: WorldVec2, center: WorldVec2, width: f32, height: f32)
 fn read_local_input(
     snapshot: &FrameSnapshot,
     pointer: &PointerCombatInput,
+    keyboard: &KeyboardCombatInput,
     shortbow_pressed: bool,
 ) -> PlayerInput {
     let player = snapshot.players[Side::One.index()];
     PlayerInput {
-        up: is_key_down(KeyCode::W) || is_key_down(KeyCode::Up),
-        down: is_key_down(KeyCode::S) || is_key_down(KeyCode::Down),
-        left: is_key_down(KeyCode::A) || is_key_down(KeyCode::Left),
-        right: is_key_down(KeyCode::D) || is_key_down(KeyCode::Right),
+        up: keyboard.is_down(KeyCode::W) || keyboard.is_down(KeyCode::Up),
+        down: keyboard.is_down(KeyCode::S) || keyboard.is_down(KeyCode::Down),
+        left: keyboard.is_down(KeyCode::A) || keyboard.is_down(KeyCode::Left),
+        right: keyboard.is_down(KeyCode::D) || keyboard.is_down(KeyCode::Right),
         shortbow: shortbow_pressed,
-        longbow: is_key_down(KeyCode::X) || pointer.longbow_held,
+        longbow: keyboard.is_down(KeyCode::X) || pointer.longbow_held,
         aim_angle: pointer.aim_angle(player.position),
         intercept_aim: false,
     }
 }
 
 /// Maps IJKL/B/V controls to the same input intent used by AI and network players.
-fn read_local_opponent_input(shortbow_pressed: bool) -> PlayerInput {
+fn read_local_opponent_input(
+    keyboard: &KeyboardCombatInput,
+    shortbow_pressed: bool,
+) -> PlayerInput {
     PlayerInput {
-        up: is_key_down(KeyCode::I),
-        down: is_key_down(KeyCode::K),
-        left: is_key_down(KeyCode::J),
-        right: is_key_down(KeyCode::L),
+        up: keyboard.is_down(KeyCode::I),
+        down: keyboard.is_down(KeyCode::K),
+        left: keyboard.is_down(KeyCode::J),
+        right: keyboard.is_down(KeyCode::L),
         shortbow: shortbow_pressed,
-        longbow: is_key_down(KeyCode::V),
+        longbow: keyboard.is_down(KeyCode::V),
         aim_angle: keyboard_aim_angle(
-            is_key_down(KeyCode::T),
-            is_key_down(KeyCode::G),
-            is_key_down(KeyCode::F),
-            is_key_down(KeyCode::H),
+            keyboard.is_down(KeyCode::T),
+            keyboard.is_down(KeyCode::G),
+            keyboard.is_down(KeyCode::F),
+            keyboard.is_down(KeyCode::H),
         ),
         intercept_aim: false,
     }
@@ -872,16 +928,28 @@ fn draw_player(
     }
 }
 
+/// A settled round must keep its own number until the next round actually starts.
+fn displayed_round(snapshot: &FrameSnapshot) -> u8 {
+    snapshot.round_result.map_or_else(
+        || snapshot.score.player_one_wins + snapshot.score.player_two_wins + 1,
+        dual_protocol::RoundResult::round_number,
+    )
+}
+
+fn player_labels(mode: GameMode) -> (&'static str, &'static str) {
+    match mode {
+        GameMode::Demo => ("AI 1", "AI 2"),
+        GameMode::VersusAi => ("YOU", "RIVAL"),
+        GameMode::LocalTwoPlayer => ("PLAYER 1", "PLAYER 2"),
+    }
+}
+
 /// Displays match state, controls, pause feedback, and the completed-round prompt.
 fn draw_hud(snapshot: &FrameSnapshot, viewport: Viewport, hud: HudState<'_>) {
-    let (player_one_label, player_two_label) = if hud.game_mode == GameMode::LocalTwoPlayer {
-        ("PLAYER 1", "PLAYER 2")
-    } else {
-        ("YOU", "RIVAL")
-    };
+    let (player_one_label, player_two_label) = player_labels(hud.game_mode);
     let score = format!(
         "ROUND {}  |  {player_one_label} {} - {} {player_two_label}  |  FIRST TO {}",
-        snapshot.score.player_one_wins + snapshot.score.player_two_wins + 1,
+        displayed_round(snapshot),
         snapshot.score.player_one_wins,
         snapshot.score.player_two_wins,
         snapshot.score.rounds_to_win
@@ -929,25 +997,6 @@ fn draw_hud(snapshot: &FrameSnapshot, viewport: Viewport, hud: HudState<'_>) {
         viewport.logical_size(14.0),
         Color::from_rgba(232, 192, 96, 255),
     );
-    if hud.paused {
-        draw_rectangle(
-            viewport.left,
-            viewport.top,
-            viewport.logical_size(ARENA_WIDTH),
-            viewport.logical_size(ARENA_HEIGHT),
-            Color::from_rgba(8, 12, 18, 155),
-        );
-        let label = "PAUSED - PRESS P TO RESUME";
-        let font_size = viewport.logical_size(36.0);
-        let measure = measure_text(label, None, font_size as u16, 1.0);
-        draw_text(
-            label,
-            viewport.left + (viewport.logical_size(ARENA_WIDTH) - measure.width) * 0.5,
-            viewport.top + viewport.logical_size(360.0),
-            font_size,
-            WHITE,
-        );
-    }
     if let Some(result) = snapshot.round_result {
         draw_rectangle(
             viewport.left,
@@ -956,11 +1005,17 @@ fn draw_hud(snapshot: &FrameSnapshot, viewport: Viewport, hud: HudState<'_>) {
             viewport.logical_size(ARENA_HEIGHT),
             Color::from_rgba(8, 12, 18, 155),
         );
-        let winner = match (result.winner(), hud.game_mode == GameMode::LocalTwoPlayer) {
-            (dual_protocol::WinnerSide::SideOne, true) => "PLAYER 1 WINS THE ROUND",
-            (dual_protocol::WinnerSide::SideTwo, true) => "PLAYER 2 WINS THE ROUND",
-            (dual_protocol::WinnerSide::SideOne, false) => "YOU WIN THE ROUND",
-            (dual_protocol::WinnerSide::SideTwo, false) => "RIVAL WINS THE ROUND",
+        let winner = match (result.winner(), hud.game_mode) {
+            (dual_protocol::WinnerSide::SideOne, GameMode::VersusAi) => "YOU WIN THE ROUND",
+            (dual_protocol::WinnerSide::SideTwo, GameMode::VersusAi) => "RIVAL WINS THE ROUND",
+            (dual_protocol::WinnerSide::SideOne, GameMode::LocalTwoPlayer) => {
+                "PLAYER 1 WINS THE ROUND"
+            }
+            (dual_protocol::WinnerSide::SideTwo, GameMode::LocalTwoPlayer) => {
+                "PLAYER 2 WINS THE ROUND"
+            }
+            (dual_protocol::WinnerSide::SideOne, GameMode::Demo) => "AI 1 WINS THE ROUND",
+            (dual_protocol::WinnerSide::SideTwo, GameMode::Demo) => "AI 2 WINS THE ROUND",
         };
         let winner_size = viewport.logical_size(42.0);
         let winner_measure = measure_text(winner, None, winner_size as u16, 1.0);
@@ -971,7 +1026,7 @@ fn draw_hud(snapshot: &FrameSnapshot, viewport: Viewport, hud: HudState<'_>) {
             winner_size,
             WHITE,
         );
-        if hud.game_mode != GameMode::Demo {
+        if hud.game_mode != GameMode::Demo && !hud.paused {
             let completed = if result.match_complete() {
                 "MATCH COMPLETE - PRESS R TO PLAY AGAIN"
             } else {
@@ -989,11 +1044,35 @@ fn draw_hud(snapshot: &FrameSnapshot, viewport: Viewport, hud: HudState<'_>) {
         }
         hud::draw_round_report(snapshot, viewport, hud.game_mode);
     }
-    if hud.settings_open {
-        draw_settings_overlay(viewport, hud.audio_volume_label);
-    }
     if let Some(feedback) = hud.tactical_feedback {
         hud::draw_tactical_feedback(feedback, viewport, snapshot.round_result.is_some());
+    }
+    if hud.paused {
+        draw_rectangle(
+            viewport.left,
+            viewport.top,
+            viewport.logical_size(ARENA_WIDTH),
+            viewport.logical_size(ARENA_HEIGHT),
+            Color::from_rgba(8, 12, 18, 155),
+        );
+        let label = "PAUSED - PRESS P TO RESUME";
+        let font_size = viewport.logical_size(36.0);
+        let measure = measure_text(label, None, font_size as u16, 1.0);
+        let label_y = if snapshot.round_result.is_some() {
+            270.0
+        } else {
+            360.0
+        };
+        draw_text(
+            label,
+            viewport.left + (viewport.logical_size(ARENA_WIDTH) - measure.width) * 0.5,
+            viewport.top + viewport.logical_size(label_y),
+            font_size,
+            WHITE,
+        );
+    }
+    if hud.settings_open {
+        draw_settings_overlay(viewport, hud.audio_volume_label);
     }
     if let Some(number) = hud.round_countdown
         && !hud.paused
@@ -1214,6 +1293,106 @@ mod tests {
         assert_eq!(
             keyboard_aim_angle(true, false, false, true),
             Some(-FRAC_PI_4)
+        );
+    }
+
+    #[test]
+    fn held_keyboard_inputs_require_release_after_pause_and_countdown() {
+        let mut input = KeyboardCombatInput::default();
+        let held = HashSet::from([KeyCode::W, KeyCode::X, KeyCode::I, KeyCode::V]);
+        input.sample(false, held.clone());
+        input.sample(true, held.clone());
+        for key in &held {
+            assert!(!input.is_down(*key));
+            assert!(!input.accepts_press(*key));
+        }
+        // Releasing one key rearms only that key; other keys remain isolated.
+        input.sample(true, HashSet::from([KeyCode::X, KeyCode::I, KeyCode::V]));
+        input.sample(true, held.clone());
+        assert!(input.is_down(KeyCode::W));
+        assert!(!input.is_down(KeyCode::X));
+        input.sample(false, held.clone());
+        input.sample(true, held);
+        assert!(!input.is_down(KeyCode::W));
+        input.sample(true, HashSet::new());
+        input.sample(true, HashSet::from([KeyCode::X, KeyCode::V]));
+        assert!(input.is_down(KeyCode::X));
+        assert!(input.is_down(KeyCode::V));
+    }
+
+    #[test]
+    fn keyboard_gate_does_not_deliver_shots_from_inactive_frames() {
+        let mut input = KeyboardCombatInput::default();
+        input.sample(false, HashSet::from([KeyCode::Z, KeyCode::B]));
+        assert!(!input.accepts_press(KeyCode::Z));
+        input.sample(true, HashSet::from([KeyCode::Z, KeyCode::B]));
+        assert!(!input.accepts_press(KeyCode::Z));
+        assert!(!input.accepts_press(KeyCode::B));
+        input.sample(true, HashSet::new());
+        assert!(input.accepts_press(KeyCode::Z));
+        assert!(input.accepts_press(KeyCode::B));
+    }
+
+    #[test]
+    fn fixed_step_stops_at_round_result_even_with_remaining_catch_up_budget() {
+        let accumulated = LOGICAL_STEP_SECONDS * 5.0;
+        assert!(can_step_combat(true, false, accumulated, 0));
+        assert!(!can_step_combat(true, true, accumulated, 1));
+        assert!(!can_step_combat(false, false, accumulated, 0));
+        assert!(!can_step_combat(
+            true,
+            false,
+            accumulated,
+            MAX_CATCH_UP_STEPS
+        ));
+        assert!(!can_step_combat(true, false, 0.0, 0));
+    }
+
+    #[test]
+    fn result_round_number_remains_stable_until_round_reset() {
+        let mut simulation = Simulation::new(
+            SimulationConfig {
+                spawn_positions: [WorldVec2::new(640.0, 620.0), WorldVec2::new(640.0, 120.0)],
+                ..SimulationConfig::default()
+            },
+            MATCH_SEED,
+        );
+        let held = PlayerInput {
+            longbow: true,
+            aim_angle: Some(-std::f32::consts::FRAC_PI_2),
+            ..PlayerInput::empty()
+        };
+        for round in 1..=3 {
+            assert_eq!(displayed_round(&simulation.snapshot()), round);
+            for _ in 0..dual_sim::LONGBOW_CHARGE_FRAMES {
+                simulation.step([held, PlayerInput::empty()]);
+            }
+            simulation.step([PlayerInput::empty(); 2]);
+            for _ in 0..20 {
+                if simulation.round_result().is_some() {
+                    break;
+                }
+                simulation.step([PlayerInput::empty(); 2]);
+            }
+            assert_eq!(simulation.round_result().unwrap().round_number(), round);
+            assert_eq!(displayed_round(&simulation.snapshot()), round);
+            assert!(!can_step_combat(true, true, LOGICAL_STEP_SECONDS * 4.0, 1));
+            if round < 3 {
+                simulation.reset_round();
+            }
+        }
+        assert!(simulation.score().is_complete());
+        simulation.reset_match();
+        assert_eq!(displayed_round(&simulation.snapshot()), 1);
+    }
+
+    #[test]
+    fn scoreboard_labels_follow_input_ownership() {
+        assert_eq!(player_labels(GameMode::Demo), ("AI 1", "AI 2"));
+        assert_eq!(player_labels(GameMode::VersusAi), ("YOU", "RIVAL"));
+        assert_eq!(
+            player_labels(GameMode::LocalTwoPlayer),
+            ("PLAYER 1", "PLAYER 2")
         );
     }
 
