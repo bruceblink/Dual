@@ -1,8 +1,7 @@
 use audio_feedback::AudioFeedback;
 use dual_sim::{
-    ARENA_HEIGHT, ARENA_WIDTH, AiController, AiDifficulty, ArenaKind, FPS, FrameSnapshot,
-    PLAYER_BODY_SIZE, PlayerInput, PlayerPhase, Side, SimEvent, Simulation, SimulationConfig,
-    Vec2 as WorldVec2,
+    ARENA_HEIGHT, ARENA_WIDTH, ArenaKind, FPS, FrameSnapshot, PLAYER_BODY_SIZE, PlayerInput,
+    PlayerPhase, Side, SimEvent, Simulation, Vec2 as WorldVec2,
 };
 use macroquad::prelude::*;
 use settings::AudioSettings;
@@ -11,26 +10,24 @@ use std::collections::HashSet;
 mod audio_feedback;
 mod effects;
 mod hud;
+mod match_flow;
+mod mode_menu;
 mod settings;
 
+#[cfg(test)]
+use dual_sim::{AiController, AiDifficulty, SimulationConfig};
 use effects::VisualEffects;
 use hud::TacticalFeedback;
+use match_flow::{GameMode, LocalMatch, MatchSelection};
+#[cfg(test)]
+use match_flow::{MATCH_SEED, create_ai_pair};
+use mode_menu::{MenuOutcome, ModeMenu};
 
 const LOGICAL_STEP_SECONDS: f32 = 1.0 / FPS as f32;
 const MAX_CATCH_UP_STEPS: usize = 8;
 const MAX_PRESS_EDGE_RENDER_FRAMES: u8 = 8;
 const DEMO_RESULT_DURATION_SECONDS: f32 = 3.0;
 const ROUND_START_COUNTDOWN_SECONDS: f32 = 3.0;
-const MATCH_SEED: u64 = 0x4455_414c;
-
-/// Selects which input producers own the two simulation sides.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GameMode {
-    Demo,
-    VersusAi,
-    LocalTwoPlayer,
-}
-
 /// Carries presentation-only state from the loop into the immutable-snapshot HUD.
 struct HudState<'a> {
     mode_label: &'a str,
@@ -38,6 +35,7 @@ struct HudState<'a> {
     game_mode: GameMode,
     paused: bool,
     settings_open: bool,
+    mode_menu: Option<ModeMenu>,
     audio_volume_label: &'a str,
     tactical_feedback: Option<hud::TacticalFeedbackDisplay>,
     round_countdown: Option<u8>,
@@ -359,11 +357,8 @@ fn window_conf() -> Conf {
 #[macroquad::main(window_conf)]
 async fn main() {
     let audio_feedback = AudioFeedback::start();
-    let mut arena = ArenaKind::Open;
-    let mut difficulty = AiDifficulty::Standard;
-    let mut game_mode = GameMode::Demo;
-    let mut simulation = new_simulation(arena);
-    let mut ai = create_ai_pair(game_mode, difficulty, simulation.seed());
+    let mut session = LocalMatch::new(MatchSelection::default());
+    let mut mode_menu = None::<ModeMenu>;
     let mut accumulator = 0.0;
     let mut paused = false;
     let mut settings_open = false;
@@ -380,6 +375,8 @@ async fn main() {
 
     loop {
         let viewport = Viewport::from_window();
+        let game_mode = session.selection().choice.mode();
+        let mode_menu_was_open = mode_menu.is_some();
         macroquad::input::utils::repeat_all_miniquad_input(&mut focus_events, focus_subscriber);
         let focus_lost = focus_events.take_lost_focus();
         let pause_was_active = paused;
@@ -392,8 +389,33 @@ async fn main() {
             pointer_input.release();
         }
         let settings_was_open = settings_open;
-        let mut reset_match = false;
-        if settings_open {
+        let mut reset_round = false;
+        // Read the pointer once; hit tests reject the letterbox.
+        let click_point = if is_mouse_button_pressed(MouseButton::Left) {
+            let (x, y) = mouse_position();
+            viewport.arena_point(vec2(x, y))
+        } else {
+            None
+        };
+        if focus_lost {
+            // Do not dispatch presentation commands on a focus-loss frame.
+        } else if let Some(menu) = &mut mode_menu {
+            let action = menu
+                .keyboard_action()
+                .or_else(|| mode_menu::action_at(click_point));
+            if let Some(action) = action {
+                match menu.apply(action) {
+                    MenuOutcome::Editing => {}
+                    MenuOutcome::Cancel => mode_menu = None,
+                    MenuOutcome::Start(selection) => {
+                        session.start(selection);
+                        mode_menu = None;
+                        paused = false;
+                        reset_round = true;
+                    }
+                }
+            }
+        } else if settings_open {
             if is_key_pressed(KeyCode::Escape) {
                 settings_open = false;
             } else if is_key_pressed(KeyCode::Equal) || is_key_pressed(KeyCode::KpAdd) {
@@ -419,68 +441,35 @@ async fn main() {
             settings_open = true;
             accumulator = 0.0;
             press_edges.clear();
-        } else if !focus_lost {
+        } else if is_key_pressed(KeyCode::Tab) || mode_menu::open_button_hit(click_point) {
+            mode_menu = Some(ModeMenu::new(session.selection()));
+        } else {
             if is_key_pressed(KeyCode::P) {
                 paused = !paused;
                 accumulator = 0.0;
                 press_edges.clear();
                 pointer_input.release();
             } else if !paused {
-                if is_key_pressed(KeyCode::Key1) {
-                    difficulty = AiDifficulty::Basic;
-                    game_mode = GameMode::VersusAi;
-                    reset_match = true;
-                } else if is_key_pressed(KeyCode::Key2) {
-                    difficulty = AiDifficulty::Standard;
-                    game_mode = GameMode::VersusAi;
-                    reset_match = true;
-                } else if is_key_pressed(KeyCode::Key3) {
-                    difficulty = AiDifficulty::Advanced;
-                    game_mode = GameMode::VersusAi;
-                    reset_match = true;
-                } else if is_key_pressed(KeyCode::Key4) {
-                    game_mode = GameMode::LocalTwoPlayer;
-                    reset_match = true;
-                } else if is_key_pressed(KeyCode::M) {
-                    game_mode = GameMode::Demo;
-                    reset_match = true;
+                let mut selection = session.selection();
+                let choice = mode_menu::shortcut_choice();
+                let toggle_arena = is_key_pressed(KeyCode::C);
+                if let Some(choice) = choice {
+                    selection.choice = choice;
                 }
-                if is_key_pressed(KeyCode::C) {
-                    arena = match arena {
-                        ArenaKind::Open => ArenaKind::CentralCover,
-                        ArenaKind::CentralCover => ArenaKind::Open,
-                    };
-                    reset_match = true;
+                if toggle_arena {
+                    selection.toggle_arena();
                 }
-            }
-            if reset_match {
-                simulation = new_simulation(arena);
-                ai = create_ai_pair(game_mode, difficulty, simulation.seed());
-                visual_effects.clear();
-                tactical_feedback.clear();
-                paused = false;
-                accumulator = 0.0;
-                demo_result_timer.reset();
-                round_start_timer.begin();
-                press_edges.clear();
-                pointer_input = PointerCombatInput::default();
+                if choice.is_some() || toggle_arena {
+                    session.start(selection);
+                    reset_round = true;
+                } else if is_key_pressed(KeyCode::R) {
+                    session.restart_or_advance();
+                    reset_round = true;
+                }
             }
         }
 
-        if !reset_match
-            && !paused
-            && !pause_was_active
-            && !focus_lost
-            && !settings_open
-            && !settings_was_open
-            && is_key_pressed(KeyCode::R)
-        {
-            if simulation.round_result().is_some() && simulation.score().is_complete() {
-                simulation = new_simulation(arena);
-                ai = create_ai_pair(game_mode, difficulty, simulation.seed());
-            } else {
-                simulation.reset_round();
-            }
+        if reset_round {
             visual_effects.clear();
             tactical_feedback.clear();
             accumulator = 0.0;
@@ -490,11 +479,16 @@ async fn main() {
             pointer_input = PointerCombatInput::default();
         }
 
+        let game_mode = session.selection().choice.mode();
         // Treat both opening and closing an overlay as non-combat frames.
-        let transition_freeze = settings_open || settings_was_open || pause_was_active;
+        let transition_freeze = settings_open
+            || settings_was_open
+            || pause_was_active
+            || mode_menu.is_some()
+            || mode_menu_was_open;
         let combat_active = should_advance_simulation(paused, transition_freeze)
             && !round_start_timer.active
-            && simulation.round_result().is_none();
+            && session.simulation().round_result().is_none();
         let local_input_active = combat_active && !focus_lost && game_mode != GameMode::Demo;
         keyboard_input.sample(local_input_active, get_keys_down());
         if !local_input_active {
@@ -525,29 +519,32 @@ async fn main() {
         let mut steps = 0;
         while can_step_combat(
             combat_active,
-            simulation.round_result().is_some(),
+            session.simulation().round_result().is_some(),
             accumulator,
             steps,
         ) {
-            let snapshot = simulation.snapshot();
-            let player_one_input = if let Some(ai) = &mut ai[0] {
-                ai.next_input(&snapshot)
-            } else {
-                read_local_input(
-                    &snapshot,
-                    &pointer_input,
-                    &keyboard_input,
-                    press_edges.take_player_one_shortbow(),
-                )
-            };
-            let player_two_input = if let Some(ai) = &mut ai[1] {
-                ai.next_input(&snapshot)
-            } else if game_mode == GameMode::LocalTwoPlayer {
-                read_local_opponent_input(&keyboard_input, press_edges.take_player_two_shortbow())
-            } else {
-                PlayerInput::empty()
-            };
-            simulation.step([player_one_input, player_two_input]);
+            session.step(|snapshot| {
+                let player_one_input = if game_mode != GameMode::Demo {
+                    read_local_input(
+                        snapshot,
+                        &pointer_input,
+                        &keyboard_input,
+                        press_edges.take_player_one_shortbow(),
+                    )
+                } else {
+                    PlayerInput::empty()
+                };
+                let player_two_input = if game_mode == GameMode::LocalTwoPlayer {
+                    read_local_opponent_input(
+                        &keyboard_input,
+                        press_edges.take_player_two_shortbow(),
+                    )
+                } else {
+                    PlayerInput::empty()
+                };
+                [player_one_input, player_two_input]
+            });
+            let simulation = session.simulation();
             visual_effects.advance(&simulation.snapshot());
             tactical_feedback.record(simulation.events());
             if simulation.events().contains(&SimEvent::LongbowChargeReady {
@@ -562,7 +559,7 @@ async fn main() {
             accumulator -= LOGICAL_STEP_SECONDS;
             steps += 1;
         }
-        if simulation.round_result().is_some() {
+        if session.simulation().round_result().is_some() {
             accumulator = 0.0;
             press_edges.clear();
             pointer_input.release();
@@ -572,15 +569,14 @@ async fn main() {
 
         tactical_feedback.advance(get_frame_time(), paused || transition_freeze);
 
-        let has_round_result = simulation.round_result().is_some();
+        let has_round_result = session.simulation().round_result().is_some();
         if demo_result_timer.update(
             game_mode,
             has_round_result,
             paused || transition_freeze,
             get_frame_time(),
         ) {
-            simulation = new_simulation(arena);
-            ai = create_ai_pair(game_mode, difficulty, simulation.seed());
+            session.restart_demo();
             visual_effects.clear();
             tactical_feedback.clear();
             paused = false;
@@ -594,26 +590,20 @@ async fn main() {
         round_start_timer.advance(get_frame_time(), paused || transition_freeze);
 
         clear_background(Color::from_rgba(24, 28, 36, 255));
-        let mode_label = match game_mode {
-            GameMode::Demo => "DEMO",
-            GameMode::LocalTwoPlayer => "LOCAL TWO PLAYER",
-            GameMode::VersusAi => match difficulty {
-                AiDifficulty::Basic => "AI: BASIC",
-                AiDifficulty::Standard => "AI: STANDARD",
-                AiDifficulty::Advanced => "AI: ADVANCED",
-            },
-        };
+        let selection = session.selection();
+        let simulation = session.simulation();
         draw_snapshot(
-            &simulation,
+            simulation,
             &simulation.snapshot(),
             &visual_effects,
             viewport,
             HudState {
-                mode_label,
-                arena,
+                mode_label: selection.choice.label(),
+                arena: selection.arena,
                 game_mode,
                 paused,
                 settings_open,
+                mode_menu,
                 audio_volume_label: audio_settings.label(),
                 tactical_feedback: tactical_feedback.display(simulation.round_result().is_some()),
                 round_countdown: round_start_timer.displayed_number(),
@@ -621,33 +611,6 @@ async fn main() {
         );
         next_frame().await;
     }
-}
-
-/// Creates the seeded input producers for the selected two-player mode.
-fn create_ai_pair(
-    mode: GameMode,
-    difficulty: AiDifficulty,
-    seed: u64,
-) -> [Option<AiController>; 2] {
-    match mode {
-        GameMode::Demo => [
-            Some(AiController::new(Side::One, difficulty, seed)),
-            Some(AiController::new(Side::Two, difficulty, seed)),
-        ],
-        GameMode::VersusAi => [None, Some(AiController::new(Side::Two, difficulty, seed))],
-        GameMode::LocalTwoPlayer => [None, None],
-    }
-}
-
-/// Rebuilds a clean match after arena or play-mode changes.
-fn new_simulation(arena: ArenaKind) -> Simulation {
-    Simulation::new(
-        SimulationConfig {
-            arena,
-            ..SimulationConfig::default()
-        },
-        MATCH_SEED,
-    )
 }
 
 /// Settings and pause overlays both freeze rule time without changing match state.
@@ -962,7 +925,7 @@ fn draw_hud(snapshot: &FrameSnapshot, viewport: Viewport, hud: HudState<'_>) {
         WHITE,
     );
     let controls = match hud.game_mode {
-        GameMode::Demo => "DEMO: AI vs AI  |  1-3 vs AI  4 local duel  M demo  O settings",
+        GameMode::Demo => "DEMO: AI vs AI  |  TAB modes  1-3 vs AI  4 local duel",
         GameMode::VersusAi => {
             "WASD / arrows move | mouse aim | Z / click shortbow | X / right click longbow"
         }
@@ -975,6 +938,7 @@ fn draw_hud(snapshot: &FrameSnapshot, viewport: Viewport, hud: HudState<'_>) {
         viewport.logical_size(15.0),
         Color::from_rgba(224, 224, 224, 220),
     );
+    mode_menu::draw_open_button(viewport);
     draw_menu_button(
         viewport,
         WorldVec2::new(1180.0, 44.0),
@@ -1045,7 +1009,12 @@ fn draw_hud(snapshot: &FrameSnapshot, viewport: Viewport, hud: HudState<'_>) {
         hud::draw_round_report(snapshot, viewport, hud.game_mode);
     }
     if let Some(feedback) = hud.tactical_feedback {
-        hud::draw_tactical_feedback(feedback, viewport, snapshot.round_result.is_some());
+        hud::draw_tactical_feedback(
+            feedback,
+            viewport,
+            snapshot.round_result.is_some(),
+            hud.game_mode,
+        );
     }
     if hud.paused {
         draw_rectangle(
@@ -1077,9 +1046,13 @@ fn draw_hud(snapshot: &FrameSnapshot, viewport: Viewport, hud: HudState<'_>) {
     if let Some(number) = hud.round_countdown
         && !hud.paused
         && !hud.settings_open
+        && hud.mode_menu.is_none()
         && snapshot.round_result.is_none()
     {
         draw_round_countdown(number, viewport);
+    }
+    if let Some(menu) = hud.mode_menu {
+        mode_menu::draw_overlay(menu, viewport);
     }
 }
 

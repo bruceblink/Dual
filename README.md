@@ -13,7 +13,15 @@ cd rust
 cargo run --locked -p dual-client --release
 ```
 
-默认进入 AI 演示。按 1、2、3 选择三档人机难度，按 4 进入本地双人，按 M 返回演示；C 切换场地，P 暂停，O 打开设置，R 重置或进入下一回合。玩家一使用 WASD 或方向键移动，鼠标瞄准，Z / 左键射短弓，X / 右键蓄力长弓。玩家二使用 IJKL 移动，TFGH 瞄准，B / V 攻击。留白区域不接受鼠标攻击或新的瞄准目标。
+默认进入 AI 演示。点击右上角 MODES / TAB 或按 Tab 打开模式选择界面，选择三档人机难度、本地双人、演示及两种场地；START / Enter 确认新比赛，BACK / Escape 或 Tab 保留原比赛。快捷键 1、2、3 直接选择三档人机，4 进入本地双人，M 返回演示；C 切换场地，P 暂停，O 打开设置，R 重置或进入下一回合。玩家一使用 WASD 或方向键移动，鼠标瞄准，Z / 左键射短弓，X / 右键蓄力长弓。玩家二使用 IJKL 移动，TFGH 瞄准，B / V 攻击。留白区域不接受鼠标攻击或新的瞄准目标。
+
+### Macroquad 实际运行界面
+
+![Macroquad 模式选择（Linux 虚拟窗口）](docs/acceptance/macroquad/2026-12-12-mode-menu.png)
+
+![Macroquad 本地双人中央掩体（Linux 虚拟窗口）](docs/acceptance/macroquad/2026-12-12-local-cover.png)
+
+以上为当前 Rust Release 客户端实际窗口截图。其他回合结算和再战截图、复跑命令及验收边界见 [Linux 虚拟窗口验收](docs/acceptance/macroquad/2026-12-12.md)。
 
 从 `rust/` 执行验证：
 

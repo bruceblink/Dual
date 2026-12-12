@@ -147,8 +147,8 @@ fn draw_report_column(viewport: Viewport, center_x: f32, label: &str, stats: Pla
 /// Maps simulation sides to concise labels that match each local play mode.
 fn player_label(side: Side, mode: GameMode) -> &'static str {
     match (mode, side) {
-        (GameMode::Demo, Side::One) => "P1",
-        (GameMode::Demo, Side::Two) => "P2",
+        (GameMode::Demo, Side::One) => "AI 1",
+        (GameMode::Demo, Side::Two) => "AI 2",
         (GameMode::LocalTwoPlayer, Side::One) => "P1",
         (GameMode::LocalTwoPlayer, Side::Two) => "P2",
         (GameMode::VersusAi, Side::One) => "YOU",
@@ -328,6 +328,7 @@ pub(super) fn draw_tactical_feedback(
     feedback: TacticalFeedbackDisplay,
     viewport: Viewport,
     round_complete: bool,
+    mode: GameMode,
 ) {
     let event = feedback.event;
     let color = match event.kind {
@@ -338,12 +339,12 @@ pub(super) fn draw_tactical_feedback(
         TacticalEventKind::Finish => Color::from_rgba(192, 64, 64, 255),
         TacticalEventKind::Intercept => Color::from_rgba(96, 208, 232, 255),
     };
-    let label = tactical_feedback_label(event, round_complete);
+    let label = tactical_feedback_label(event, mode);
     let center_x = viewport.world_to_screen(dual_sim::Vec2::new(640.0, 0.0)).x;
     let center_y = if round_complete { 430.0 } else { 112.0 };
     let font_size = viewport.logical_size(22.0);
     draw_centered_text(
-        label,
+        &label,
         center_x,
         viewport
             .world_to_screen(dual_sim::Vec2::new(640.0, center_y))
@@ -353,21 +354,21 @@ pub(super) fn draw_tactical_feedback(
     );
 }
 
-fn tactical_feedback_label(event: TacticalEvent, round_complete: bool) -> &'static str {
+fn tactical_feedback_label(event: TacticalEvent, mode: GameMode) -> String {
     if event.kind == TacticalEventKind::Intercept {
-        return "ARROWS: INTERCEPT";
+        return "ARROWS: INTERCEPT".into();
     }
-    match (event.attacker, event.kind, round_complete) {
-        (Some(Side::One), TacticalEventKind::Pressure, _) => "YOU: PRESSURE",
-        (Some(Side::Two), TacticalEventKind::Pressure, _) => "RIVAL: PRESSURE",
-        (Some(Side::One), TacticalEventKind::Opening, _) => "YOU: OPENING",
-        (Some(Side::Two), TacticalEventKind::Opening, _) => "RIVAL: OPENING",
-        (Some(Side::One), TacticalEventKind::Disrupt, _) => "YOU: CHARGE BREAK",
-        (Some(Side::Two), TacticalEventKind::Disrupt, _) => "RIVAL: CHARGE BREAK",
-        (Some(Side::One), TacticalEventKind::Finish, _) => "YOU: FINISH",
-        (Some(Side::Two), TacticalEventKind::Finish, _) => "RIVAL: FINISH",
-        _ => "TACTICAL EVENT",
-    }
+    let Some(attacker) = event.attacker else {
+        return "TACTICAL EVENT".into();
+    };
+    let kind = match event.kind {
+        TacticalEventKind::Pressure => "PRESSURE",
+        TacticalEventKind::Opening => "OPENING",
+        TacticalEventKind::Disrupt => "CHARGE BREAK",
+        TacticalEventKind::Finish => "FINISH",
+        TacticalEventKind::Intercept => unreachable!(),
+    };
+    format!("{}: {kind}", player_label(attacker, mode))
 }
 
 #[cfg(test)]
@@ -431,13 +432,22 @@ mod tests {
         assert_eq!(
             tactical_feedback_label(
                 TacticalEvent::for_side(Side::One, TacticalEventKind::Finish, 1),
-                true
+                GameMode::VersusAi
             ),
             "YOU: FINISH"
         );
         assert_eq!(
-            tactical_feedback_label(TacticalEvent::intercept(1), false),
+            tactical_feedback_label(TacticalEvent::intercept(1), GameMode::LocalTwoPlayer),
             "ARROWS: INTERCEPT"
+        );
+        let event = TacticalEvent::for_side(Side::Two, TacticalEventKind::Disrupt, 3);
+        assert_eq!(
+            tactical_feedback_label(event, GameMode::Demo),
+            "AI 2: CHARGE BREAK"
+        );
+        assert_eq!(
+            tactical_feedback_label(event, GameMode::LocalTwoPlayer),
+            "P2: CHARGE BREAK"
         );
     }
 }
