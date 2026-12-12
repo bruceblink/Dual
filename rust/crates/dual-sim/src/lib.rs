@@ -654,6 +654,8 @@ pub struct ArrowState {
     pub kind: ArrowKind,
     pub position: Vec2,
     pub previous_position: Vec2,
+    /// True volley origin, retained even after the firing player moves.
+    launch_position: Vec2,
     pub velocity: Vec2,
     pub speed: f32,
     pub rotation_angle: f32,
@@ -667,11 +669,17 @@ impl ArrowState {
             kind,
             position,
             previous_position: position,
+            launch_position: position,
             velocity: Vec2::from_angle(angle).scale(speed),
             speed,
             rotation_angle: angle,
             removed: false,
         }
+    }
+
+    fn launched_from(mut self, origin: Vec2) -> Self {
+        self.launch_position = origin;
+        self
     }
 
     fn update(&mut self) {
@@ -834,6 +842,17 @@ impl From<ArrowState> for ArrowSnapshot {
     }
 }
 
+/// Geometry captured at the existing lethal collision decision, before the arrow is removed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LethalHitSnapshot {
+    pub attacker: Side,
+    pub target: Side,
+    pub launch_position: Vec2,
+    /// Position of the projectile at the confirmed discrete player collision.
+    pub impact_position: Vec2,
+    pub target_position: Vec2,
+}
+
 /// A complete immutable frame view. Rendering must only read this structure.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FrameSnapshot {
@@ -843,6 +862,8 @@ pub struct FrameSnapshot {
     pub arrows: Vec<ArrowSnapshot>,
     pub score: MatchScore,
     pub round_result: Option<RoundResult>,
+    /// At most one lethal hit per attacking side; retained with the terminal frame.
+    pub lethal_hits: [Option<LethalHitSnapshot>; 2],
     pub round_stats: RoundCombatStats,
     pub events: Vec<SimEvent>,
 }
@@ -856,6 +877,7 @@ pub struct Simulation {
     arrows: Vec<ArrowState>,
     score: MatchScore,
     last_round_result: Option<RoundResult>,
+    lethal_hits: [Option<LethalHitSnapshot>; 2],
     previous_shortbow: [bool; 2],
     buffered_shortbow_frames: [u16; 2],
     tactical_events: TacticalEventRecorder,
@@ -877,6 +899,7 @@ impl Simulation {
             frame: 0,
             arrows: Vec::new(),
             last_round_result: None,
+            lethal_hits: [None; 2],
             previous_shortbow: [false; 2],
             buffered_shortbow_frames: [0; 2],
             tactical_events: TacticalEventRecorder::default(),
@@ -911,6 +934,7 @@ impl Simulation {
                 .collect(),
             score: self.score,
             round_result: self.last_round_result,
+            lethal_hits: self.lethal_hits,
             round_stats: self.round_stats,
             events: self.events.clone(),
         }
@@ -968,6 +992,7 @@ impl Simulation {
         ];
         self.arrows.clear();
         self.last_round_result = None;
+        self.lethal_hits = [None; 2];
         self.previous_shortbow = [false; 2];
         self.buffered_shortbow_frames = [0; 2];
         self.tactical_events.reset();
@@ -1237,24 +1262,30 @@ impl Simulation {
             let position = player
                 .position
                 .plus(direction.scale(shaft_index as f32 * LONGBOW_COMPONENT_INTERVAL));
-            self.arrows.push(ArrowState::new(
-                player.side,
-                ArrowKind::LongbowShaft,
-                position,
-                player.aim_angle,
-                LONGBOW_SPEED,
-            ));
+            self.arrows.push(
+                ArrowState::new(
+                    player.side,
+                    ArrowKind::LongbowShaft,
+                    position,
+                    player.aim_angle,
+                    LONGBOW_SPEED,
+                )
+                .launched_from(player.position),
+            );
         }
         let head_position = player
             .position
             .plus(direction.scale(LONGBOW_SHAFT_COUNT as f32 * LONGBOW_COMPONENT_INTERVAL));
-        self.arrows.push(ArrowState::new(
-            player.side,
-            ArrowKind::LongbowHead,
-            head_position,
-            player.aim_angle,
-            LONGBOW_SPEED,
-        ));
+        self.arrows.push(
+            ArrowState::new(
+                player.side,
+                ArrowKind::LongbowHead,
+                head_position,
+                player.aim_angle,
+                LONGBOW_SPEED,
+            )
+            .launched_from(player.position),
+        );
         let player_mut = &mut self.players[index];
         player_mut.longbow_charge_frames = 0;
         player_mut.longbow_recovery_frames = LONGBOW_RECOVERY_FRAMES;
@@ -1344,6 +1375,13 @@ impl Simulation {
 
                 self.arrows[arrow_index].removed = true;
                 if arrow.kind.is_lethal() {
+                    self.lethal_hits[attacker.index()] = Some(LethalHitSnapshot {
+                        attacker,
+                        target,
+                        launch_position: arrow.launch_position,
+                        impact_position: arrow.position,
+                        target_position: target_player.position,
+                    });
                     self.players[target.index()].phase = PlayerPhase::Dead;
                     let stats = self.round_stats.player_mut(attacker);
                     stats.longbow_hits = stats.longbow_hits.saturating_add(1);
@@ -1674,6 +1712,9 @@ mod tests {
         assert_eq!(result.winner(), WinnerSide::SideTwo);
         assert_eq!(simulation.players()[0].phase, PlayerPhase::Dead);
         assert_eq!(simulation.players()[1].phase, PlayerPhase::Dead);
+        let hits = simulation.snapshot().lethal_hits;
+        assert_eq!(hits[0].unwrap().attacker, Side::One);
+        assert_eq!(hits[1].unwrap().attacker, Side::Two);
     }
 
     #[test]
@@ -1806,6 +1847,52 @@ mod tests {
         let frozen = simulation.snapshot();
         simulation.step([held, held]);
         assert_eq!(simulation.snapshot(), frozen);
+    }
+
+    #[test]
+    fn lethal_geometry_retains_launch_after_shooter_moves_and_clears_on_reset() {
+        let mut simulation = Simulation::new(SimulationConfig::default(), 12);
+        let held = PlayerInput {
+            longbow: true,
+            ..PlayerInput::empty()
+        };
+        for _ in 0..LONGBOW_CHARGE_FRAMES {
+            simulation.step([held, PlayerInput::empty()]);
+        }
+        simulation.step([PlayerInput::empty(); 2]);
+        let launch = simulation.players()[0].position;
+        assert!(
+            simulation
+                .arrows
+                .iter()
+                .all(|arrow| arrow.launch_position == launch)
+        );
+        for _ in 0..20 {
+            simulation.step([
+                PlayerInput {
+                    right: true,
+                    ..PlayerInput::empty()
+                },
+                PlayerInput::empty(),
+            ]);
+            if simulation.round_result().is_some() {
+                break;
+            }
+        }
+        let snapshot = simulation.snapshot();
+        let hit = snapshot.lethal_hits[0].expect("confirmed lethal hit");
+        assert_eq!(hit.launch_position, launch);
+        assert_ne!(snapshot.players[0].position, launch);
+        assert_eq!(hit.target_position, snapshot.players[1].position);
+        assert!(
+            (hit.impact_position.minus(hit.target_position)).length_squared()
+                < (PLAYER_RADIUS + LONGBOW_COMPONENT_RADIUS).powi(2)
+        );
+        assert!(snapshot.lethal_hits[1].is_none());
+        simulation.step([held; 2]);
+        assert_eq!(simulation.snapshot(), snapshot);
+        simulation.reset_round();
+        assert_eq!(simulation.snapshot().lethal_hits, [None; 2]);
     }
 
     #[test]

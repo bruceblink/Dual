@@ -9,12 +9,14 @@ use std::collections::HashSet;
 
 mod aim_feedback;
 mod audio_feedback;
+mod combat_feedback;
 mod effects;
 mod hud;
 mod match_flow;
 mod mode_menu;
 mod settings;
 
+use combat_feedback::CombatFeedback;
 #[cfg(test)]
 use dual_sim::{AiController, AiDifficulty, SimulationConfig};
 use effects::VisualEffects;
@@ -40,6 +42,7 @@ struct HudState<'a> {
     audio_volume_label: &'a str,
     tactical_feedback: Option<hud::TacticalFeedbackDisplay>,
     round_countdown: Option<u8>,
+    combat_feedback: &'a CombatFeedback,
 }
 
 /// Defines the clickable actions on the settings overlay.
@@ -62,25 +65,27 @@ struct PressEdges {
 }
 
 impl PressEdges {
-    /// Queues render-frame edges and expires them if a fixed tick stalls or focus changes.
-    fn capture(&mut self, player_one: bool, player_two: bool) {
+    /// Queues render-frame edges. Intentional hit stop must not age a buffered shot.
+    fn capture(&mut self, player_one: bool, player_two: bool, hit_stopped: bool) {
         Self::capture_one(
             &mut self.player_one_shortbow,
             &mut self.player_one_age,
             player_one,
+            hit_stopped,
         );
         Self::capture_one(
             &mut self.player_two_shortbow,
             &mut self.player_two_age,
             player_two,
+            hit_stopped,
         );
     }
 
-    fn capture_one(pending: &mut bool, age: &mut u8, pressed: bool) {
+    fn capture_one(pending: &mut bool, age: &mut u8, pressed: bool, hit_stopped: bool) {
         if pressed {
             *pending = true;
             *age = MAX_PRESS_EDGE_RENDER_FRAMES;
-        } else if *pending {
+        } else if *pending && !hit_stopped {
             *age = age.saturating_sub(1);
             if *age == 0 {
                 *pending = false;
@@ -365,6 +370,7 @@ async fn main() {
     let mut settings_open = false;
     let mut audio_settings = AudioSettings::default();
     let mut visual_effects = VisualEffects::default();
+    let mut combat_feedback = CombatFeedback::default();
     let mut tactical_feedback = TacticalFeedback::default();
     let mut demo_result_timer = DemoResultTimer::default();
     let mut round_start_timer = RoundStartTimer::default();
@@ -463,7 +469,7 @@ async fn main() {
                 if choice.is_some() || toggle_arena {
                     session.start(selection);
                     reset_round = true;
-                } else if is_key_pressed(KeyCode::R) {
+                } else if is_key_pressed(KeyCode::R) && !combat_feedback.lethal_freezing() {
                     session.restart_or_advance();
                     reset_round = true;
                 }
@@ -472,6 +478,7 @@ async fn main() {
 
         if reset_round {
             visual_effects.clear();
+            combat_feedback.clear();
             tactical_feedback.clear();
             accumulator = 0.0;
             demo_result_timer.reset();
@@ -519,17 +526,20 @@ async fn main() {
                 game_mode == GameMode::LocalTwoPlayer
                     && keyboard_input.accepts_press(KeyCode::B)
                     && is_key_pressed(KeyCode::B),
+                combat_feedback.hit_stopped(),
             );
         }
 
-        if combat_active {
+        let was_hit_stopped = combat_feedback.hit_stopped();
+        let was_lethal_freezing = combat_feedback.lethal_freezing();
+        if combat_active && !was_hit_stopped {
             accumulator += get_frame_time().clamp(0.0, 0.25);
         } else {
             accumulator = 0.0;
         }
         let mut steps = 0;
         while can_step_combat(
-            combat_active,
+            combat_active && !combat_feedback.hit_stopped(),
             session.simulation().round_result().is_some(),
             accumulator,
             steps,
@@ -556,7 +566,9 @@ async fn main() {
                 [player_one_input, player_two_input]
             });
             let simulation = session.simulation();
-            visual_effects.advance(&simulation.snapshot());
+            let snapshot = simulation.snapshot();
+            visual_effects.advance(&snapshot);
+            combat_feedback.record(&snapshot);
             tactical_feedback.record(simulation.events());
             if let Some(audio) = &audio_feedback {
                 audio.play_events(simulation.events());
@@ -568,22 +580,45 @@ async fn main() {
             accumulator = 0.0;
             press_edges.clear();
             pointer_input.release();
+        } else if combat_feedback.hit_stopped() {
+            // Never repay wall-clock hit stop as extra deterministic steps.
+            accumulator = 0.0;
         } else if steps == MAX_CATCH_UP_STEPS {
             accumulator = accumulator.min(LOGICAL_STEP_SECONDS);
         }
 
-        tactical_feedback.advance(get_frame_time(), paused || transition_freeze);
-
+        let overlay_frozen = paused || transition_freeze;
+        let feedback_just_started = (!was_hit_stopped && combat_feedback.hit_stopped())
+            || (!was_lethal_freezing && combat_feedback.lethal_freezing());
+        if !feedback_just_started {
+            combat_feedback.advance(get_frame_time(), overlay_frozen);
+        }
         let has_round_result = session.simulation().round_result().is_some();
+        if !overlay_frozen && steps == 0 && (has_round_result || was_hit_stopped) {
+            visual_effects.advance_presentation(get_frame_time());
+        }
+        tactical_feedback.advance(
+            get_frame_time(),
+            overlay_frozen
+                || was_hit_stopped
+                || combat_feedback.hit_stopped()
+                || was_lethal_freezing
+                || combat_feedback.lethal_freezing(),
+        );
+
         if demo_result_timer.update(
             game_mode,
-            has_round_result,
+            combat_feedback.result_visible(has_round_result),
             paused || transition_freeze,
             get_frame_time(),
         ) {
             session.restart_demo();
             visual_effects.clear();
+            combat_feedback.clear();
             tactical_feedback.clear();
+            if let Some(audio) = &audio_feedback {
+                audio.clear();
+            }
             paused = false;
             accumulator = 0.0;
             demo_result_timer.reset();
@@ -612,6 +647,7 @@ async fn main() {
                 audio_volume_label: audio_settings.label(),
                 tactical_feedback: tactical_feedback.display(simulation.round_result().is_some()),
                 round_countdown: round_start_timer.displayed_number(),
+                combat_feedback: &combat_feedback,
             },
         );
         next_frame().await;
@@ -921,12 +957,19 @@ fn player_labels(mode: GameMode) -> (&'static str, &'static str) {
 
 /// Displays match state, controls, pause feedback, and the completed-round prompt.
 fn draw_hud(snapshot: &FrameSnapshot, viewport: Viewport, hud: HudState<'_>) {
+    let result_visible = hud
+        .combat_feedback
+        .result_visible(snapshot.round_result.is_some());
+    let (one_wins, two_wins) = combat_feedback::visible_wins(snapshot, result_visible);
+    if hud.combat_feedback.lethal_freezing() {
+        hud.combat_feedback.draw_trails(snapshot, viewport);
+    }
     let (player_one_label, player_two_label) = player_labels(hud.game_mode);
     let score = format!(
         "ROUND {}  |  {player_one_label} {} - {} {player_two_label}  |  FIRST TO {}",
         displayed_round(snapshot),
-        snapshot.score.player_one_wins,
-        snapshot.score.player_two_wins,
+        one_wins,
+        two_wins,
         snapshot.score.rounds_to_win
     );
     draw_text(
@@ -973,7 +1016,7 @@ fn draw_hud(snapshot: &FrameSnapshot, viewport: Viewport, hud: HudState<'_>) {
         viewport.logical_size(14.0),
         Color::from_rgba(232, 192, 96, 255),
     );
-    if let Some(result) = snapshot.round_result {
+    if let Some(result) = snapshot.round_result.filter(|_| result_visible) {
         draw_rectangle(
             viewport.left,
             viewport.top,
@@ -981,6 +1024,7 @@ fn draw_hud(snapshot: &FrameSnapshot, viewport: Viewport, hud: HudState<'_>) {
             viewport.logical_size(ARENA_HEIGHT),
             Color::from_rgba(8, 12, 18, 155),
         );
+        hud.combat_feedback.draw_trails(snapshot, viewport);
         let winner = match (result.winner(), hud.game_mode) {
             (dual_protocol::WinnerSide::SideOne, GameMode::VersusAi) => "YOU WIN THE ROUND",
             (dual_protocol::WinnerSide::SideTwo, GameMode::VersusAi) => "RIVAL WINS THE ROUND",
@@ -1018,9 +1062,22 @@ fn draw_hud(snapshot: &FrameSnapshot, viewport: Viewport, hud: HudState<'_>) {
                 Color::from_rgba(232, 192, 96, 255),
             );
         }
+        if let Some(label) = combat_feedback::lethal_label(snapshot, hud.game_mode) {
+            let font_size = viewport.logical_size(22.0);
+            let measure = measure_text(&label, None, font_size as u16, 1.0);
+            draw_text(
+                &label,
+                viewport.left + (viewport.logical_size(ARENA_WIDTH) - measure.width) * 0.5,
+                viewport.top + viewport.logical_size(430.0),
+                font_size,
+                Color::from_rgba(240, 96, 88, 255),
+            );
+        }
         hud::draw_round_report(snapshot, viewport, hud.game_mode);
     }
-    if let Some(feedback) = hud.tactical_feedback {
+    if let Some(feedback) = hud.tactical_feedback
+        && snapshot.round_result.is_none()
+    {
         hud::draw_tactical_feedback(
             feedback,
             viewport,
@@ -1384,7 +1441,7 @@ mod tests {
     #[test]
     fn queued_weapon_presses_survive_until_one_fixed_tick() {
         let mut edges = PressEdges::default();
-        edges.capture(true, true);
+        edges.capture(true, true, false);
         assert!(edges.take_player_one_shortbow());
         assert!(!edges.take_player_one_shortbow());
         assert!(edges.take_player_two_shortbow());
@@ -1394,8 +1451,26 @@ mod tests {
     #[test]
     fn clearing_pressed_edges_drops_paused_or_reset_shots() {
         let mut edges = PressEdges::default();
-        edges.capture(true, true);
+        edges.capture(true, true, false);
         edges.clear();
+        assert!(!edges.take_player_one_shortbow());
+        assert!(!edges.take_player_two_shortbow());
+    }
+
+    #[test]
+    fn hit_stop_preserves_buffered_shots_without_replaying_them() {
+        let mut edges = PressEdges::default();
+        edges.capture(true, false, false);
+        for _ in 0..32 {
+            edges.capture(false, false, true);
+        }
+        edges.capture(false, true, true);
+        for _ in 0..32 {
+            edges.capture(false, false, true);
+        }
+        edges.capture(false, false, false);
+        assert!(edges.take_player_one_shortbow());
+        assert!(edges.take_player_two_shortbow());
         assert!(!edges.take_player_one_shortbow());
         assert!(!edges.take_player_two_shortbow());
     }
@@ -1403,9 +1478,9 @@ mod tests {
     #[test]
     fn queued_weapon_press_expires_after_a_stalled_fixed_step() {
         let mut edges = PressEdges::default();
-        edges.capture(true, false);
+        edges.capture(true, false, false);
         for _ in 0..MAX_PRESS_EDGE_RENDER_FRAMES {
-            edges.capture(false, false);
+            edges.capture(false, false, false);
         }
         assert!(!edges.take_player_one_shortbow());
     }

@@ -11,6 +11,7 @@ pub(super) struct VisualEffects {
     particles: Vec<EffectParticle>,
     last_frame: Option<u64>,
     random_state: u64,
+    presentation_accumulator: f32,
 }
 
 impl Default for VisualEffects {
@@ -19,6 +20,7 @@ impl Default for VisualEffects {
             particles: Vec::with_capacity(160),
             last_frame: None,
             random_state: 0x6475_616c_2d65_6666,
+            presentation_accumulator: 0.0,
         }
     }
 }
@@ -30,6 +32,7 @@ impl VisualEffects {
             return;
         }
         self.last_frame = Some(snapshot.frame);
+        self.presentation_accumulator = 0.0;
 
         for event in &snapshot.events {
             match event {
@@ -131,6 +134,20 @@ impl VisualEffects {
             }
         }
 
+        self.advance_particles();
+    }
+
+    /// Age particles during presentation-only freezes without replaying simulation events.
+    pub(super) fn advance_presentation(&mut self, seconds: f32) {
+        const STEP: f32 = 1.0 / dual_sim::FPS as f32;
+        self.presentation_accumulator += seconds.clamp(0.0, 0.25);
+        while self.presentation_accumulator >= STEP {
+            self.presentation_accumulator -= STEP;
+            self.advance_particles();
+        }
+    }
+
+    fn advance_particles(&mut self) {
         for particle in &mut self.particles {
             particle.advance();
         }
@@ -141,6 +158,7 @@ impl VisualEffects {
     pub(super) fn clear(&mut self) {
         self.particles.clear();
         self.last_frame = None;
+        self.presentation_accumulator = 0.0;
     }
 
     /// Draws particles in the same logical arena transform as players and projectiles.
@@ -422,6 +440,29 @@ mod tests {
 
         assert_eq!(repeated, once);
         assert!(!once.particles.is_empty());
+    }
+
+    #[test]
+    fn presentation_ticks_expire_particles_without_replaying_rule_events() {
+        let mut simulation = Simulation::new(SimulationConfig::default(), 17);
+        simulation.step([
+            PlayerInput {
+                shortbow: true,
+                ..PlayerInput::empty()
+            },
+            PlayerInput::empty(),
+        ]);
+        let snapshot = simulation.snapshot();
+        let mut effects = VisualEffects::default();
+        effects.advance(&snapshot);
+        assert!(!effects.particles.is_empty());
+        for _ in 0..4 {
+            effects.advance_presentation(0.25);
+        }
+        assert!(effects.particles.is_empty());
+        effects.advance(&snapshot);
+        assert!(effects.particles.is_empty());
+        assert_eq!(effects.last_frame, Some(snapshot.frame));
     }
 
     #[test]
