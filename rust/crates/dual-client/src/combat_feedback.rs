@@ -1,5 +1,6 @@
 //! Presentation clocks and confirmed lethal geometry. Never advances rules time.
-use crate::{GameMode, Viewport};
+use crate::match_flow::GameMode;
+use crate::viewport::Viewport;
 use dual_protocol::WinnerSide;
 use dual_sim::{FPS, FrameSnapshot, LethalHitSnapshot, Side, SimEvent, TacticalEventKind, Vec2};
 use macroquad::prelude::*;

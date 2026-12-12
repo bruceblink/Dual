@@ -1,5 +1,5 @@
 //! Read-only battle feedback derived from the rules snapshot and shared cover geometry.
-use crate::Viewport;
+use crate::viewport::Viewport;
 use dual_sim::{
     ARENA_HEIGHT, ARENA_WIDTH, ArenaKind, DAMAGED_END_FEEDBACK_FRAMES, DAMAGED_FRAMES,
     LONGBOW_AUTO_AIM_RANGE, LONGBOW_CHARGE_FRAMES, LONGBOW_COMPONENT_RADIUS, PlayerPhase,

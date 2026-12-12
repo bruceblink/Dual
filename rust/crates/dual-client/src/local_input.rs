@@ -1,5 +1,6 @@
 //! Local input adapter; maps window events to the rules-layer PlayerInput contract.
-use crate::{GameMode, Viewport};
+use crate::match_flow::GameMode;
+use crate::viewport::Viewport;
 use dual_sim::{FrameSnapshot, PlayerInput, Side, Vec2 as WorldVec2};
 use macroquad::prelude::*;
 use std::collections::HashSet;

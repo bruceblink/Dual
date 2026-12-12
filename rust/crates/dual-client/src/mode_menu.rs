@@ -1,6 +1,7 @@
 //! Transactional local mode selector: draft changes do not mutate the live match.
 use crate::match_flow::{MatchSelection, ModeChoice};
-use crate::{Viewport, draw_menu_button, point_in_button};
+use crate::renderer::draw_menu_button;
+use crate::viewport::{Viewport, point_in_button};
 use dual_sim::{ARENA_HEIGHT, ARENA_WIDTH, ArenaKind, Vec2};
 use macroquad::prelude::*;
 
