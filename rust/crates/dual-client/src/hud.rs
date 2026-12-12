@@ -5,7 +5,8 @@ use dual_sim::{
 };
 use macroquad::prelude::*;
 
-use crate::{GameMode, Viewport};
+use crate::match_flow::GameMode;
+use crate::viewport::Viewport;
 
 const TACTICAL_FEEDBACK_SECONDS: f32 = 0.75;
 const STATUS_PANEL_COLOR: Color = Color::new(0.04, 0.05, 0.07, 0.72);
