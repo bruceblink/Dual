@@ -1294,8 +1294,8 @@ impl Simulation {
             if first.removed {
                 continue;
             }
-            for second_index in (first_index + 1)..self.arrows.len() {
-                let second = self.arrows[second_index];
+            for (second_index, second) in self.arrows.iter().enumerate().skip(first_index + 1) {
+                let second = *second;
                 if second.removed || first.owner == second.owner {
                     continue;
                 }
