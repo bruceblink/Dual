@@ -40,14 +40,14 @@ impl ModeMenu {
         MenuOutcome::Editing
     }
 
-    pub(super) fn keyboard_action(&self) -> Option<MenuAction> {
-        if is_key_pressed(KeyCode::Escape) || is_key_pressed(KeyCode::Tab) {
+    pub(super) fn keyboard_action(&self, pressed: impl Fn(KeyCode) -> bool) -> Option<MenuAction> {
+        if pressed(KeyCode::Escape) || pressed(KeyCode::Tab) {
             Some(MenuAction::Cancel)
-        } else if is_key_pressed(KeyCode::Enter) {
+        } else if pressed(KeyCode::Enter) {
             Some(MenuAction::Start)
-        } else if let Some(choice) = shortcut_choice() {
+        } else if let Some(choice) = shortcut_choice(&pressed) {
             Some(MenuAction::ChooseMode(choice))
-        } else if is_key_pressed(KeyCode::C) {
+        } else if pressed(KeyCode::C) {
             let mut draft = self.draft;
             draft.toggle_arena();
             Some(MenuAction::ChooseArena(draft.arena))
@@ -57,7 +57,7 @@ impl ModeMenu {
     }
 }
 
-pub(super) fn shortcut_choice() -> Option<ModeChoice> {
+pub(super) fn shortcut_choice(pressed: impl Fn(KeyCode) -> bool) -> Option<ModeChoice> {
     [
         (KeyCode::Key1, ModeChoice::Basic),
         (KeyCode::Key2, ModeChoice::Standard),
@@ -66,7 +66,7 @@ pub(super) fn shortcut_choice() -> Option<ModeChoice> {
         (KeyCode::M, ModeChoice::Demo),
     ]
     .into_iter()
-    .find_map(|(key, choice)| is_key_pressed(key).then_some(choice))
+    .find_map(|(key, choice)| pressed(key).then_some(choice))
 }
 
 #[derive(Clone, Copy)]

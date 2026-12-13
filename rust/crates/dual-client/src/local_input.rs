@@ -267,6 +267,31 @@ pub(super) struct PhysicalFrame {
     longbow_down: bool,
 }
 
+impl PhysicalFrame {
+    pub(super) fn is_pressed(&self, key: KeyCode) -> bool {
+        self.pressed.contains(&key)
+    }
+
+    pub(super) fn click_point(&self) -> Option<WorldVec2> {
+        if self.shortbow_pressed {
+            self.aim
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_input(keys: &[KeyCode], click: Option<WorldVec2>) -> Self {
+        Self {
+            held: keys.iter().copied().collect(),
+            pressed: keys.iter().copied().collect(),
+            aim: click,
+            shortbow_pressed: click.is_some(),
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct LocalInput {
     keyboard: KeyboardCombatInput,

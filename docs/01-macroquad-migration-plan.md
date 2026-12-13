@@ -341,3 +341,11 @@ Docker 不可用时集成测试标记为未完成，不用 mock 或静态 fixtur
 - 新增 frame_clock.rs、renderer.rs、viewport.rs；主循环由 1227 行减至 391 行。渲染器仅接收快照和只读表现状态，不接收 Simulation。调度器独立管理 60 Hz 固定步长、八步追帧上限、暂停/命中停顿/终局的时间债务清理，保持原本地规则时序。
 - 自动化门禁全通过：客户端 58、协议 5、模拟器 30、Java 回放 3，共 96 项。四套 Linux Release 窗口回归脚本成功运行；输入像素与虚拟 PCM 断言通过，关键模式、结算、致命过渡和预瞄截图已人工抽查。详见 [M3-1 验收记录](acceptance/macroquad/2026-12-13-m3.md)。
 - 本次采用独立分支及 PR，目标为 feature/macroquad-migration；CI 通过前不合并。M3 下一步收敛比赛运行时、覆盖层状态和统一重置路径，为 M4 联机接入提供输入/模拟/表现边界。
+
+### 2026-12-13（M3-2 客户端运行时与命令边界）
+
+- 基线 1c31810eda2e6973d182c2acf50754ad9cf5bd08；PR #2 及合并后 Macroquad CI 49042630323 通过。
+- 新增 runtime.rs 与 window_ui.rs；ClientRuntime 集中持有比赛生命周期、互斥设置/模式覆盖层、独立暂停、输入与表现时钟，所有重置共享统一清理路径；窗口只负责采样、推进、读取只读渲染视图。main.rs 从 391 行缩减到 70 行。
+- RuntimeAudio 输出端口支持无设备测试；命令消费使用与战斗输入一致的可信物理帧，并在运行时再次验证命令权限。保留确定性模拟、比赛规则与协议。
+- 本地 102 项 Rust 测试、Rustfmt、严格 Clippy、Release build 全部通过；四套 Linux 窗口脚本及像素/PCM 断言通过，关键截图已人工抽查。见 [M3-2 验收](acceptance/macroquad/2026-12-13-m32.md)。
+- 独立 PR 目标仍为 feature/macroquad-migration；通过远端 CI 后合并。下一步明确本地与网络会话输入/帧结果边界，随后进入 M4。M2 剩余实机验收继续保留。
